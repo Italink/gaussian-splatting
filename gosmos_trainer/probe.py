@@ -14,6 +14,7 @@ from .contract import (
     OUTPUT_PROFILE,
     RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
+    SUPERVISION_PROFILE,
     sha256_json,
 )
 
@@ -98,6 +99,7 @@ def collect_environment() -> dict[str, Any]:
             environment["rasterizer_contract"] == RASTERIZER_CONTRACT
         )
         importlib.import_module("gaussian_renderer")
+        importlib.import_module("gosmos_trainer.supervision")
         importlib.import_module("scene")
 
         environment["imports_ok"] = True
@@ -141,7 +143,7 @@ def build_capabilities(
         "requests": [REQUEST_SCHEMA],
         "datasets": [DATASET_SCHEMA],
         "rasterizers": [RASTERIZER_CONTRACT],
-        "supervision_profiles": [],
+        "supervision_profiles": [SUPERVISION_PROFILE],
         "density_policies": [],
         "output_profiles": [OUTPUT_PROFILE],
         "checkpoints": [CHECKPOINT_SCHEMA],
@@ -156,6 +158,9 @@ def build_capabilities(
         "deterministic_surface_queries",
         "native_raster_geometry_moments",
         "raster_attribution_v1",
+        "exact_geometry_supervision_draft",
+        "typed_density_evidence",
+        "dual_band_surface_shell",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,

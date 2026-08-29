@@ -13,6 +13,7 @@ CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v1"
 OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
 DATASET_SCHEMA = "gosmos-model-to-gs/v1"
 RASTERIZER_CONTRACT = "gosmos-raster-moments/v1"
+SUPERVISION_PROFILE = "gosmos-exact-geometry/draft-1"
 
 _TOP_LEVEL_FIELDS = {
     "schema",
