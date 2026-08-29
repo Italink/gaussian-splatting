@@ -1,6 +1,9 @@
 import io
 import json
+import subprocess
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from gosmos_trainer.contract import (
     CAPABILITIES_SCHEMA,
@@ -13,7 +16,7 @@ from gosmos_trainer.contract import (
     validate_request,
 )
 from gosmos_trainer.events import EventProtocolError, EventWriter
-from gosmos_trainer.probe import parse_nested_revisions
+from gosmos_trainer.probe import _run, parse_nested_revisions
 
 
 def make_request() -> dict:
@@ -70,7 +73,9 @@ class TrainerRequestTests(unittest.TestCase):
             "D208E0453AEA43E4E10EA3DCBCF417F4CE55A090F0C2D555562E409DD4886C68",
             document["request_sha256"],
         )
-        self.assertEqual(document["request_sha256"], request_sha256(json.loads(json.dumps(document))))
+        self.assertEqual(
+            document["request_sha256"], request_sha256(json.loads(json.dumps(document)))
+        )
 
     def test_unknown_field_is_rejected(self) -> None:
         document = make_request()
@@ -123,6 +128,14 @@ class EventWriterTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_git_probe_does_not_inherit_host_stdin_handle(self) -> None:
+        completed = subprocess.CompletedProcess(["git", "status"], 0, "", "")
+        with mock.patch(
+            "gosmos_trainer.probe.subprocess.run", return_value=completed
+        ) as run:
+            self.assertIs(completed, _run(["git", "status"], Path("C:/Trainer")))
+        self.assertIs(subprocess.DEVNULL, run.call_args.kwargs["stdin"])
+
     def test_nested_revision_parser_preserves_git_state(self) -> None:
         revisions = parse_nested_revisions(
             " 0123456789abcdef submodules/clean (heads/main)\n"

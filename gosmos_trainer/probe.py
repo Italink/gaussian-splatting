@@ -24,7 +24,12 @@ CommandRunner = Callable[[list[str], Path], subprocess.CompletedProcess[str]]
 
 def _run(command: list[str], root: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        command, cwd=root, check=False, capture_output=True, text=True
+        command,
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
     )
 
 
