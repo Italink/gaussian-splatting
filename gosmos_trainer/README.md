@@ -1,0 +1,48 @@
+# Gosmos Trainer Adapter
+
+`gosmos_trainer.dataset` 是 `gosmos-model-to-gs/v1` 的唯一 Trainer-side Dataset authority。它不调用 Graphdeco COLMAP/Blender reader，也不估计 camera、depth、Coverage 或 material semantics。
+
+## Loading contract
+
+```python
+from gosmos_trainer.dataset import load_dataset
+
+dataset = load_dataset(dataset_path)
+targets = dataset.load_view(camera_index)
+nearest = dataset.surface_query.nearest(points_training_meters[0])
+```
+
+`load_dataset` 在返回前执行以下 fail-fast validation：
+
+- `manifest.json` 是 `complete` commit marker，schema 与 field set 精确匹配 v1。
+- 所有 artifact path 保持在 Dataset root 内，size、SHA-256 与 `dataset_sha256` 全部重算。
+- `camera_index`、view paths 与 `inverse_depth_scale` 参与 metadata hash，不允许静默重映射。
+- PNG 必须是 non-interlaced raw linear 16-bit grayscale/RGBA；CRC、critical chunks、gamma、dimensions 与 channels 均验证。
+- `Q/C/D/N` 满足 premultiplied bounds、`C=0` exact free-space 与 foreground positive inverse-Z。
+- camera rotation、center、translation、pixel convention 与 UE cm ↔ training meter transform 通过 round-trip invariant。
+- `surface.ply` 与 `initial_points.ply` 只接受精确的 versioned ASCII properties；invalid index、material reference、non-finite/degenerate geometry 被拒绝。
+
+所有 validation failure 使用 `ContractError.code`；COLMAP-only directory 返回 `dataset_missing`，不会 fallback。
+
+## Typed data
+
+- `ViewTargets`：linear premultiplied color `Q`、Coverage `C`、premultiplied inverse-Z `D`、camera-facing normal moment `N`。
+- `Camera`：exact PINHOLE intrinsics/extrinsics，以及 `ray`、`project`、positive-depth utilities。
+- `CandidatePool`：ordered position、normal、RGB、material index 与 neutral priority extension。
+- `SurfaceQuery`：unsigned meter point-to-triangle distance、nearest triangle、barycentric、reference normal 与 material index。
+
+`SurfaceQuery` 使用 deterministic median BVH；相同距离按最低 triangle index tie-break，并提供 `nearest_brute_force` 作为 CPU reference。
+
+## View split
+
+Split 是 adapter contract 的 deterministic derivation，不修改 exported camera order：
+
+- 少于 8 个 views：全部为 `train`。
+- 其余 Dataset：`index % 8 == 0` 为 `acceptance`，`index % 8 == 4` 为 `calibration`，其余为 `train`。
+
+## Canonical fixtures
+
+- `tests/fixtures/gosmos_model_to_gs_v1`：由 UE `FGosmosDatasetWriter` 实际发布的完整 2×2 Dataset。
+- `tests/fixtures/png_moments_v1`：包含 subpixel Coverage、normal bias、inverse-Z 与 exact `C=0` free-space 的 raw PNG16 moments。
+
+这些 fixtures 是后续 Rasterizer、Supervision Profile、Density Policy 与 Benchmark conformance tests 的共享输入。

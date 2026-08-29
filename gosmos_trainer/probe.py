@@ -1,26 +1,28 @@
 import hashlib
-import json
-import os
+import importlib
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .contract import (
     CAPABILITIES_SCHEMA,
     CHECKPOINT_SCHEMA,
+    DATASET_SCHEMA,
     OUTPUT_PROFILE,
     REQUEST_SCHEMA,
     sha256_json,
 )
 
-
 CommandRunner = Callable[[list[str], Path], subprocess.CompletedProcess[str]]
 
 
 def _run(command: list[str], root: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, cwd=root, check=False, capture_output=True, text=True)
+    return subprocess.run(
+        command, cwd=root, check=False, capture_output=True, text=True
+    )
 
 
 def _git(command_runner: CommandRunner, root: Path, *arguments: str) -> str:
@@ -32,7 +34,12 @@ def _git(command_runner: CommandRunner, root: Path, *arguments: str) -> str:
 
 def parse_nested_revisions(status: str) -> list[dict[str, str]]:
     revisions: list[dict[str, str]] = []
-    status_names = {" ": "clean", "-": "uninitialized", "+": "mismatch", "U": "conflict"}
+    status_names = {
+        " ": "clean",
+        "-": "uninitialized",
+        "+": "mismatch",
+        "U": "conflict",
+    }
     for raw_line in status.splitlines():
         if not raw_line:
             continue
@@ -80,9 +87,10 @@ def collect_environment() -> dict[str, Any]:
         environment["cuda_available"] = torch.cuda.is_available()
         if environment["cuda_available"]:
             environment["gpu_name"] = torch.cuda.get_device_name(0)
-        import gaussian_renderer
-        import scene
         from simple_knn._C import distCUDA2
+
+        importlib.import_module("gaussian_renderer")
+        importlib.import_module("scene")
 
         environment["imports_ok"] = True
         if environment["cuda_available"]:
@@ -93,7 +101,7 @@ def collect_environment() -> dict[str, Any]:
             distances = distCUDA2(points)
             torch.cuda.synchronize()
             environment["smoke_ok"] = bool(distances.is_cuda and distances.numel() == 3)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001
         environment["error"] = repr(error)
     return environment
 
@@ -112,7 +120,9 @@ def build_capabilities(
     environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     source_value = source if source is not None else collect_source(root)
-    environment_value = environment if environment is not None else collect_environment()
+    environment_value = (
+        environment if environment is not None else collect_environment()
+    )
     license_value = {
         "file": "LICENSE.md",
         "sha256": _sha256_file(root / "LICENSE.md"),
@@ -121,7 +131,7 @@ def build_capabilities(
     }
     contracts = {
         "requests": [REQUEST_SCHEMA],
-        "datasets": [],
+        "datasets": [DATASET_SCHEMA],
         "supervision_profiles": [],
         "density_policies": [],
         "output_profiles": [OUTPUT_PROFILE],
@@ -132,6 +142,9 @@ def build_capabilities(
         "checkpoint_compatibility",
         "structured_events",
         "typed_failures",
+        "native_dataset_adapter",
+        "raw_png16_moments",
+        "deterministic_surface_queries",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,

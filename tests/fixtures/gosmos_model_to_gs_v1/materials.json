@@ -1,0 +1,13 @@
+{
+	"schema": "gosmos-material-semantics/v1",
+	"materials": [
+		{
+			"index": 0,
+			"slot": "Default",
+			"asset": "/Engine/EngineMaterials/DefaultMaterial",
+			"classification": "opaque",
+			"mask_clip_value": 0,
+			"fingerprint": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+		}
+	]
+}

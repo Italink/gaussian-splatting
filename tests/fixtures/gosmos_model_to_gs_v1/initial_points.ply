@@ -1,0 +1,17 @@
+ply
+format ascii 1.0
+comment schema gosmos-initial-candidates/v1
+element vertex 1
+property double x
+property double y
+property double z
+property double nx
+property double ny
+property double nz
+property uchar red
+property uchar green
+property uchar blue
+property int material_index
+property double priority
+end_header
+0.10000000000000001 -0.29999999999999999 -0.20000000000000001 0 -1 -0 10 20 30 0 1

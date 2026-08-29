@@ -1,9 +1,9 @@
 import hashlib
 import json
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePath
-from typing import Any, Mapping
-
+from typing import Any
 
 REQUEST_SCHEMA = "gosmos-trainer-request/v1"
 CAPABILITIES_SCHEMA = "gosmos-trainer-capabilities/v1"
@@ -11,6 +11,7 @@ EVENT_SCHEMA = "gosmos-trainer-event/v1"
 FINGERPRINT_SCHEMA = "gosmos-trainer-fingerprint/v1"
 CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v1"
 OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
+DATASET_SCHEMA = "gosmos-model-to-gs/v1"
 
 _TOP_LEVEL_FIELDS = {
     "schema",
@@ -73,21 +74,33 @@ def _require_integer(parent: Mapping[str, Any], name: str, minimum: int) -> int:
     return value
 
 
-def _require_exact_fields(parent: Mapping[str, Any], expected: set[str], context: str) -> None:
+def _require_exact_fields(
+    parent: Mapping[str, Any], expected: set[str], context: str
+) -> None:
     unknown = sorted(set(parent) - expected)
     if unknown:
-        raise ContractError("unknown_field", f"{context} contains unknown fields: {', '.join(unknown)}")
+        raise ContractError(
+            "unknown_field", f"{context} contains unknown fields: {', '.join(unknown)}"
+        )
 
 
 def _validate_shell_multiplier(value: Any) -> None:
     if not isinstance(value, str):
-        raise ContractError("invalid_field", "surface_shell_tolerance_multiplier must be a decimal string")
+        raise ContractError(
+            "invalid_field",
+            "surface_shell_tolerance_multiplier must be a decimal string",
+        )
     try:
         multiplier = Decimal(value)
     except InvalidOperation as error:
-        raise ContractError("invalid_field", "surface_shell_tolerance_multiplier is not decimal") from error
+        raise ContractError(
+            "invalid_field", "surface_shell_tolerance_multiplier is not decimal"
+        ) from error
     if multiplier < Decimal("0.5") or multiplier > Decimal("2.0"):
-        raise ContractError("invalid_field", "surface_shell_tolerance_multiplier must be between 0.5 and 2.0")
+        raise ContractError(
+            "invalid_field",
+            "surface_shell_tolerance_multiplier must be between 0.5 and 2.0",
+        )
 
 
 def _is_nonempty_path(value: str) -> bool:
@@ -95,11 +108,15 @@ def _is_nonempty_path(value: str) -> bool:
     return bool(path.parts)
 
 
-def _require_supported(capabilities: Mapping[str, Any], category: str, value: str) -> None:
+def _require_supported(
+    capabilities: Mapping[str, Any], category: str, value: str
+) -> None:
     contracts = _require_mapping(capabilities, "contracts")
     supported = contracts.get(category)
     if not isinstance(supported, list) or value not in supported:
-        raise ContractError("unsupported_capability", f"{category} does not support {value}")
+        raise ContractError(
+            "unsupported_capability", f"{category} does not support {value}"
+        )
 
 
 def validate_request(
@@ -110,7 +127,10 @@ def validate_request(
         raise ContractError("invalid_document", "Trainer request must be an object")
     _require_exact_fields(document, _TOP_LEVEL_FIELDS, "request")
     if document.get("schema") != REQUEST_SCHEMA:
-        raise ContractError("unsupported_version", f"Unsupported request schema: {document.get('schema')}")
+        raise ContractError(
+            "unsupported_version",
+            f"Unsupported request schema: {document.get('schema')}",
+        )
 
     expected_hash = _require_string(document, "request_sha256")
     actual_hash = request_sha256(document)
@@ -126,15 +146,23 @@ def validate_request(
         "trainer_fingerprint",
     )
     if fingerprint.get("schema") != FINGERPRINT_SCHEMA:
-        raise ContractError("unsupported_version", "Unsupported Trainer fingerprint schema")
+        raise ContractError(
+            "unsupported_version", "Unsupported Trainer fingerprint schema"
+        )
     _require_string(fingerprint, "commit")
     if len(_require_string(fingerprint, "capability_sha256")) != 64:
-        raise ContractError("invalid_field", "trainer_fingerprint.capability_sha256 must be SHA-256")
+        raise ContractError(
+            "invalid_field", "trainer_fingerprint.capability_sha256 must be SHA-256"
+        )
     if len(_require_string(fingerprint, "license_sha256")) != 64:
-        raise ContractError("invalid_field", "trainer_fingerprint.license_sha256 must be SHA-256")
+        raise ContractError(
+            "invalid_field", "trainer_fingerprint.license_sha256 must be SHA-256"
+        )
     nested_revisions = fingerprint.get("nested_revisions")
     if not isinstance(nested_revisions, list):
-        raise ContractError("invalid_field", "trainer_fingerprint.nested_revisions must be an array")
+        raise ContractError(
+            "invalid_field", "trainer_fingerprint.nested_revisions must be an array"
+        )
     for revision in nested_revisions:
         if not isinstance(revision, Mapping):
             raise ContractError("invalid_field", "nested revision must be an object")
@@ -186,13 +214,17 @@ def validate_request(
     _require_exact_fields(resume, {"checkpoint", "compatibility"}, "resume")
     checkpoint = resume.get("checkpoint")
     if checkpoint is not None and (not isinstance(checkpoint, str) or not checkpoint):
-        raise ContractError("invalid_field", "resume.checkpoint must be null or a non-empty path")
+        raise ContractError(
+            "invalid_field", "resume.checkpoint must be null or a non-empty path"
+        )
     checkpoint_schema = _require_string(resume, "compatibility")
 
     license_value = _require_mapping(document, "license")
     _require_exact_fields(license_value, {"acknowledged"}, "license")
     if license_value.get("acknowledged") is not True:
-        raise ContractError("license_not_acknowledged", "Trainer license terms must be acknowledged")
+        raise ContractError(
+            "license_not_acknowledged", "Trainer license terms must be acknowledged"
+        )
 
     extensions = document.get("extensions", {})
     if not isinstance(extensions, Mapping):
@@ -200,7 +232,9 @@ def validate_request(
 
     if capabilities is not None:
         if capabilities.get("schema") != CAPABILITIES_SCHEMA:
-            raise ContractError("unsupported_version", "Unsupported capabilities schema")
+            raise ContractError(
+                "unsupported_version", "Unsupported capabilities schema"
+            )
         _require_supported(capabilities, "requests", REQUEST_SCHEMA)
         _require_supported(capabilities, "datasets", dataset_schema)
         _require_supported(capabilities, "supervision_profiles", supervision_profile)
@@ -210,10 +244,19 @@ def validate_request(
         source = _require_mapping(capabilities, "source")
         license_metadata = _require_mapping(capabilities, "license")
         if fingerprint["commit"] != source.get("commit"):
-            raise ContractError("fingerprint_mismatch", "Trainer commit changed after preflight")
+            raise ContractError(
+                "fingerprint_mismatch", "Trainer commit changed after preflight"
+            )
         if fingerprint["capability_sha256"] != capabilities.get("capability_sha256"):
-            raise ContractError("fingerprint_mismatch", "Trainer capabilities changed after preflight")
+            raise ContractError(
+                "fingerprint_mismatch", "Trainer capabilities changed after preflight"
+            )
         if fingerprint["license_sha256"] != license_metadata.get("sha256"):
-            raise ContractError("fingerprint_mismatch", "Trainer license changed after preflight")
+            raise ContractError(
+                "fingerprint_mismatch", "Trainer license changed after preflight"
+            )
         if fingerprint["nested_revisions"] != source.get("nested_revisions"):
-            raise ContractError("fingerprint_mismatch", "Trainer nested revisions changed after preflight")
+            raise ContractError(
+                "fingerprint_mismatch",
+                "Trainer nested revisions changed after preflight",
+            )

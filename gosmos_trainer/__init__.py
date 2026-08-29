@@ -1,6 +1,7 @@
 from .contract import (
     CAPABILITIES_SCHEMA,
     CHECKPOINT_SCHEMA,
+    DATASET_SCHEMA,
     EVENT_SCHEMA,
     OUTPUT_PROFILE,
     REQUEST_SCHEMA,
@@ -13,6 +14,7 @@ from .contract import (
 __all__ = [
     "CAPABILITIES_SCHEMA",
     "CHECKPOINT_SCHEMA",
+    "DATASET_SCHEMA",
     "EVENT_SCHEMA",
     "OUTPUT_PROFILE",
     "REQUEST_SCHEMA",

@@ -1,0 +1,48 @@
+{
+	"schema": "gosmos-exact-cameras/v1",
+	"model": "PINHOLE",
+	"width": 2,
+	"height": 2,
+	"fx": 1.0000000000000002,
+	"fy": 1.0000000000000002,
+	"cx": 1,
+	"cy": 1,
+	"pixel_center": "integer-plus-0.5",
+	"image_origin": "top-left",
+	"cameras": [
+		{
+			"index": 0,
+			"center_training_m": [
+				3,
+				-0,
+				-0
+			],
+			"right_row": [
+				-1.2246467991473535e-16,
+				-0,
+				1
+			],
+			"down_row": [
+				-0,
+				1,
+				0
+			],
+			"forward_row": [
+				-1,
+				-0,
+				-1.2246467991473535e-16
+			],
+			"translation": [
+				3.6739403974420604e-16,
+				0,
+				3
+			],
+			"quaternion_wxyz": [
+				0.70710678118654746,
+				-0,
+				0.70710678118654757,
+				0
+			]
+		}
+	]
+}

@@ -5,6 +5,7 @@ import unittest
 from gosmos_trainer.contract import (
     CAPABILITIES_SCHEMA,
     CHECKPOINT_SCHEMA,
+    DATASET_SCHEMA,
     OUTPUT_PROFILE,
     REQUEST_SCHEMA,
     ContractError,
@@ -26,7 +27,7 @@ def make_request() -> dict:
             "license_sha256": "B" * 64,
             "nested_revisions": [],
         },
-        "dataset": {"schema": "gosmos-model-to-gs/v1", "path": "C:/Dataset Path"},
+        "dataset": {"schema": DATASET_SCHEMA, "path": "C:/Dataset Path"},
         "output": {"path": "C:/Output Path", "profile": OUTPUT_PROFILE},
         "training": {
             "supervision_profile": "gosmos-exact-geometry/draft-1",
@@ -52,7 +53,7 @@ def make_capabilities() -> dict:
         "license": {"sha256": "B" * 64},
         "contracts": {
             "requests": [REQUEST_SCHEMA],
-            "datasets": ["gosmos-model-to-gs/v1"],
+            "datasets": [DATASET_SCHEMA],
             "supervision_profiles": ["gosmos-exact-geometry/draft-1"],
             "density_policies": ["gosmos-source-aware-density/draft-1"],
             "output_profiles": [OUTPUT_PROFILE],

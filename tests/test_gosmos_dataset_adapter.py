@@ -1,0 +1,314 @@
+import binascii
+import io
+import json
+import shutil
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from gosmos_trainer.cli import run_request
+from gosmos_trainer.contract import (
+    CAPABILITIES_SCHEMA,
+    CHECKPOINT_SCHEMA,
+    DATASET_SCHEMA,
+    OUTPUT_PROFILE,
+    REQUEST_SCHEMA,
+    ContractError,
+    request_sha256,
+)
+from gosmos_trainer.dataset import (
+    ViewRecord,
+    _decode_png16,
+    _decode_view,
+    derive_view_split,
+    load_dataset,
+)
+from gosmos_trainer.events import EventWriter
+from gosmos_trainer.probe import build_capabilities
+
+FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures"
+DATASET_FIXTURE = FIXTURE_ROOT / "gosmos_model_to_gs_v1"
+PNG_FIXTURE = FIXTURE_ROOT / "png_moments_v1"
+
+
+def make_capabilities() -> dict:
+    return {
+        "schema": CAPABILITIES_SCHEMA,
+        "capability_sha256": "A" * 64,
+        "source": {"commit": "0123456789abcdef", "nested_revisions": []},
+        "license": {"sha256": "B" * 64},
+        "contracts": {
+            "requests": [REQUEST_SCHEMA],
+            "datasets": [DATASET_SCHEMA],
+            "supervision_profiles": ["gosmos-exact-geometry/draft-1"],
+            "density_policies": ["gosmos-source-aware-density/draft-1"],
+            "output_profiles": [OUTPUT_PROFILE],
+            "checkpoints": [CHECKPOINT_SCHEMA],
+        },
+    }
+
+
+def make_request(dataset_path: Path) -> dict:
+    document = {
+        "schema": REQUEST_SCHEMA,
+        "job_id": "00000000-0000-0000-0000-000000000001",
+        "trainer_fingerprint": {
+            "schema": "gosmos-trainer-fingerprint/v1",
+            "commit": "0123456789abcdef",
+            "capability_sha256": "A" * 64,
+            "license_sha256": "B" * 64,
+            "nested_revisions": [],
+        },
+        "dataset": {"schema": DATASET_SCHEMA, "path": str(dataset_path)},
+        "output": {
+            "path": str(dataset_path.parent / "output"),
+            "profile": OUTPUT_PROFILE,
+        },
+        "training": {
+            "supervision_profile": "gosmos-exact-geometry/draft-1",
+            "density_policy": "gosmos-source-aware-density/draft-1",
+            "seed": 7,
+            "fixed_updates": 10,
+            "surface_shell_tolerance_multiplier": "1.000000",
+            "budget": {"target": 100, "peak": 110},
+        },
+        "resume": {"checkpoint": None, "compatibility": CHECKPOINT_SCHEMA},
+        "license": {"acknowledged": True},
+        "extensions": {},
+    }
+    document["request_sha256"] = request_sha256(document)
+    return document
+
+
+class DatasetAdapterTests(unittest.TestCase):
+    def test_real_ue_fixture_decodes_bit_exact_targets(self) -> None:
+        first = load_dataset(DATASET_FIXTURE)
+        second = load_dataset(DATASET_FIXTURE)
+        self.assertEqual(
+            "E89775D07A44F382A00E3FB75942C2229D5ACE8A64ED073D615743970E20B44A",
+            first.dataset_sha256,
+        )
+        self.assertEqual(first.dataset_sha256, second.dataset_sha256)
+        self.assertEqual((0,), tuple(view.camera_index for view in first.views))
+        self.assertEqual(("train",), tuple(view.split for view in first.views))
+        self.assertEqual((1, 3), first.candidates.positions.shape)
+        self.assertEqual((1, 3), first.surface.triangles.shape)
+
+        targets = first.load_view(0)
+        np.testing.assert_array_equal(
+            targets.coverage, np.ones((2, 2), dtype=np.float32)
+        )
+        np.testing.assert_array_equal(
+            targets.premultiplied_color, np.zeros((2, 2, 3), dtype=np.float32)
+        )
+        np.testing.assert_array_equal(
+            targets.premultiplied_inverse_depth, np.ones((2, 2), dtype=np.float32)
+        )
+        np.testing.assert_allclose(
+            targets.premultiplied_normal,
+            np.broadcast_to(np.array([0.0, 0.0, -1.0]), (2, 2, 3)),
+            atol=2.0 / 65535.0,
+            rtol=0.0,
+        )
+        repeated = second.load_view(0)
+        np.testing.assert_array_equal(targets.coverage, repeated.coverage)
+        np.testing.assert_array_equal(
+            targets.premultiplied_normal, repeated.premultiplied_normal
+        )
+        np.testing.assert_array_equal(
+            first.candidates.positions, second.candidates.positions
+        )
+        query_point = np.array([0.1, -0.2, -0.2])
+        first_query = first.surface_query.nearest(query_point)
+        second_query = second.surface_query.nearest(query_point)
+        self.assertEqual(first_query.triangle_index, second_query.triangle_index)
+        np.testing.assert_array_equal(
+            first_query.closest_point, second_query.closest_point
+        )
+
+    def test_view_splits_are_disjoint_ordered_and_deterministic(self) -> None:
+        first = tuple(derive_view_split(index, 16) for index in range(16))
+        second = tuple(derive_view_split(index, 16) for index in range(16))
+        self.assertEqual(first, second)
+        self.assertEqual(
+            (0, 8),
+            tuple(index for index, split in enumerate(first) if split == "acceptance"),
+        )
+        self.assertEqual(
+            (4, 12),
+            tuple(index for index, split in enumerate(first) if split == "calibration"),
+        )
+        self.assertEqual(12, sum(split == "train" for split in first))
+
+    def test_png_moment_fixture_preserves_free_space_bias_and_inverse_z(self) -> None:
+        dataset = load_dataset(DATASET_FIXTURE)
+        record = ViewRecord(
+            0, "color.png", "coverage.png", "geometry.png", 0.375, "train"
+        )
+        targets = _decode_view(PNG_FIXTURE.resolve(), record, dataset.cameras[0], 2, 1)
+        np.testing.assert_allclose(
+            targets.premultiplied_color[0, 0], [0.25, 0.0, 0.0], atol=1.0 / 65535.0
+        )
+        self.assertAlmostEqual(0.5, float(targets.coverage[0, 0]), delta=1.0 / 65535.0)
+        self.assertAlmostEqual(
+            0.375, float(targets.premultiplied_inverse_depth[0, 0]), delta=1.0 / 65535.0
+        )
+        np.testing.assert_allclose(
+            targets.premultiplied_normal[0, 0], [0.0, 0.25, 0.25], atol=2.0 / 65535.0
+        )
+        np.testing.assert_array_equal(
+            targets.premultiplied_color[0, 1], np.zeros(3, dtype=np.float32)
+        )
+        self.assertEqual(0.0, float(targets.coverage[0, 1]))
+        self.assertEqual(0.0, float(targets.premultiplied_inverse_depth[0, 1]))
+        np.testing.assert_array_equal(
+            targets.premultiplied_normal[0, 1], np.zeros(3, dtype=np.float32)
+        )
+
+    def test_camera_rays_and_coordinate_round_trip_are_exact(self) -> None:
+        dataset = load_dataset(DATASET_FIXTURE)
+        unreal = np.array([[100.0, 200.0, 300.0], [-25.0, 50.0, 75.0]])
+        training = dataset.transform.unreal_centimeters_to_training_meters(unreal)
+        np.testing.assert_array_equal(training[0], [1.0, -3.0, -2.0])
+        np.testing.assert_allclose(
+            dataset.transform.training_meters_to_unreal_centimeters(training),
+            unreal,
+            atol=1.0e-12,
+            rtol=0.0,
+        )
+        camera = dataset.cameras[0]
+        origin, direction = camera.ray(1, 1)
+        x, y, depth = camera.project(origin + direction * 2.0)
+        self.assertAlmostEqual(1.5, x, places=12)
+        self.assertAlmostEqual(1.5, y, places=12)
+        self.assertGreater(depth, 0.0)
+
+    def test_png_crc_and_color_transform_metadata_are_rejected(self) -> None:
+        source = (PNG_FIXTURE / "color.png").read_bytes()
+        with tempfile.TemporaryDirectory() as temporary:
+            corrupted_path = Path(temporary) / "corrupted.png"
+            corrupted = bytearray(source)
+            corrupted[-1] ^= 1
+            corrupted_path.write_bytes(corrupted)
+            with self.assertRaises(ContractError) as raised:
+                _decode_png16(corrupted_path, 4, 2, 1)
+            self.assertEqual("dataset_png_invalid", raised.exception.code)
+
+            color_managed_path = Path(temporary) / "color-managed.png"
+            chunk_type = b"sRGB"
+            chunk_data = b"\x00"
+            chunk = (
+                struct.pack(">I", len(chunk_data))
+                + chunk_type
+                + chunk_data
+                + struct.pack(
+                    ">I", binascii.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+                )
+            )
+            iend_start = source.rfind(b"IEND") - 4
+            color_managed_path.write_bytes(
+                source[:iend_start] + chunk + source[iend_start:]
+            )
+            with self.assertRaises(ContractError) as raised:
+                _decode_png16(color_managed_path, 4, 2, 1)
+            self.assertEqual("dataset_png_invalid", raised.exception.code)
+
+    def test_all_hash_version_and_manifest_failures_are_typed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dataset"
+            shutil.copytree(DATASET_FIXTURE, root)
+            geometry = root / "views" / "000000" / "geometry.png"
+            geometry.write_bytes(geometry.read_bytes() + b"tamper")
+            with self.assertRaises(ContractError) as raised:
+                load_dataset(root)
+            self.assertEqual("dataset_hash_mismatch", raised.exception.code)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dataset"
+            shutil.copytree(DATASET_FIXTURE, root)
+            manifest_path = root / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["views"][0]["inverse_depth_scale"] = 0.5
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ContractError) as raised:
+                load_dataset(root)
+            self.assertEqual("dataset_hash_mismatch", raised.exception.code)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dataset"
+            shutil.copytree(DATASET_FIXTURE, root)
+            manifest_path = root / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["schema"] = "gosmos-model-to-gs/v2"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(ContractError) as raised:
+                load_dataset(root)
+            self.assertEqual("dataset_unsupported_version", raised.exception.code)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "colmap-only"
+            (root / "sparse" / "0").mkdir(parents=True)
+            with self.assertRaises(ContractError) as raised:
+                load_dataset(root)
+            self.assertEqual("dataset_missing", raised.exception.code)
+
+    def test_probe_advertises_only_the_implemented_dataset_contract(self) -> None:
+        repository = Path(__file__).resolve().parent.parent
+        capabilities = build_capabilities(
+            repository,
+            source={
+                "commit": "test",
+                "nested_revisions": [],
+                "remote_url": "test",
+                "dirty": False,
+            },
+            environment={"imports_ok": True, "cuda_available": True, "smoke_ok": True},
+        )
+        self.assertEqual([DATASET_SCHEMA], capabilities["contracts"]["datasets"])
+        self.assertEqual([], capabilities["contracts"]["supervision_profiles"])
+        self.assertIn("deterministic_surface_queries", capabilities["features"])
+
+    def test_cli_validates_native_dataset_and_never_falls_back_to_colmap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "request.json"
+            request_path.write_text(
+                json.dumps(make_request(DATASET_FIXTURE.resolve())), encoding="utf-8"
+            )
+            stream = io.StringIO()
+            with patch(
+                "gosmos_trainer.cli.build_capabilities",
+                return_value=make_capabilities(),
+            ):
+                exit_code = run_request(request_path, EventWriter(stream))
+            events = [json.loads(line) for line in stream.getvalue().splitlines()]
+            self.assertEqual(4, exit_code)
+            self.assertTrue(
+                any(
+                    event["payload"].get("state") == "dataset_validated"
+                    for event in events
+                )
+            )
+            self.assertEqual("trainer_not_implemented", events[-2]["payload"]["code"])
+
+            colmap_root = Path(temporary) / "colmap"
+            (colmap_root / "sparse" / "0").mkdir(parents=True)
+            request_path.write_text(
+                json.dumps(make_request(colmap_root)), encoding="utf-8"
+            )
+            stream = io.StringIO()
+            with patch(
+                "gosmos_trainer.cli.build_capabilities",
+                return_value=make_capabilities(),
+            ):
+                exit_code = run_request(request_path, EventWriter(stream))
+            events = [json.loads(line) for line in stream.getvalue().splitlines()]
+            self.assertEqual(2, exit_code)
+            self.assertEqual("dataset_missing", events[-2]["payload"]["code"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,9 +18,13 @@ def _load_request(path: Path) -> dict[str, Any]:
         with path.open("r", encoding="utf-8") as stream:
             document = json.load(stream)
     except (OSError, json.JSONDecodeError) as error:
-        raise ContractError("invalid_document", f"Unable to read Trainer request: {error}") from error
+        raise ContractError(
+            "invalid_document", f"Unable to read Trainer request: {error}"
+        ) from error
     if not isinstance(document, dict):
-        raise ContractError("invalid_document", "Trainer request root must be an object")
+        raise ContractError(
+            "invalid_document", "Trainer request root must be an object"
+        )
     return document
 
 
@@ -31,6 +35,9 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
         capabilities = build_capabilities(_repository_root())
         document = _load_request(path)
         validate_request(document, capabilities)
+        from .dataset import load_dataset
+
+        dataset = load_dataset(Path(document["dataset"]["path"]))
     except ContractError as error:
         event_writer.emit(
             "failure",
@@ -38,7 +45,7 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
         )
         event_writer.emit("terminal", {"status": "failed", "exit_code": 2})
         return 2
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001
         event_writer.emit(
             "failure",
             {"code": "probe_failed", "message": str(error), "retryable": True},
@@ -46,6 +53,16 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
         event_writer.emit("terminal", {"status": "failed", "exit_code": 3})
         return 3
 
+    event_writer.emit(
+        "lifecycle",
+        {
+            "state": "dataset_validated",
+            "dataset_sha256": dataset.dataset_sha256,
+            "views": len(dataset.views),
+            "surface_triangles": len(dataset.surface.triangles),
+            "candidates": len(dataset.candidates.positions),
+        },
+    )
     event_writer.emit(
         "failure",
         {
@@ -71,10 +88,20 @@ def main(arguments: list[str] | None = None) -> int:
     options = build_parser().parse_args(arguments)
     if options.command == "probe":
         try:
-            print(json.dumps(build_capabilities(_repository_root()), ensure_ascii=False, separators=(",", ":")))
+            print(
+                json.dumps(
+                    build_capabilities(_repository_root()),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
             return 0
-        except Exception as error:
-            print(json.dumps({"error": str(error)}, ensure_ascii=False, separators=(",", ":")))
+        except Exception as error:  # noqa: BLE001
+            print(
+                json.dumps(
+                    {"error": str(error)}, ensure_ascii=False, separators=(",", ":")
+                )
+            )
             return 3
 
     writer = EventWriter()
