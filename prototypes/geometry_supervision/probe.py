@@ -334,10 +334,14 @@ def rgb_composite(rgb: np.ndarray, coverage: np.ndarray) -> np.ndarray:
     return rgb_hwc + checkerboard(alpha.shape[0], alpha.shape[1]) * (1.0 - alpha)
 
 
-def scalar_visual(values: np.ndarray, signed: bool = False) -> np.ndarray:
+def scalar_visual(
+    values: np.ndarray,
+    signed: bool = False,
+    maximum: float | None = None,
+) -> np.ndarray:
     scalar = values[0] if values.ndim == 3 else values
     if signed:
-        scale = max(float(np.max(np.abs(scalar))), 1e-8)
+        scale = max(maximum if maximum is not None else float(np.max(np.abs(scalar))), 1e-8)
         normalized = np.clip(scalar / scale, -1.0, 1.0)
         return np.stack(
             (
@@ -347,8 +351,8 @@ def scalar_visual(values: np.ndarray, signed: bool = False) -> np.ndarray:
             ),
             axis=-1,
         )
-    maximum = max(float(np.max(scalar)), 1e-8)
-    normalized = np.clip(scalar / maximum, 0.0, 1.0)
+    scale = max(maximum if maximum is not None else float(np.max(scalar)), 1e-8)
+    normalized = np.clip(scalar / scale, 0.0, 1.0)
     return np.stack((normalized, np.sqrt(normalized), 1.0 - normalized), axis=-1)
 
 
@@ -370,7 +374,7 @@ def png_data_url(array: np.ndarray, max_size: int | None = None) -> str:
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def error_visual(prediction: dict[str, Any], target: dict[str, Any], ablation: str) -> np.ndarray:
+def error_scalar(prediction: dict[str, Any], target: dict[str, Any], ablation: str) -> np.ndarray:
     if ablation == "combined":
         errors = [
             np.mean(np.abs(to_numpy(prediction[name]) - to_numpy(target[name])), axis=0)
@@ -381,7 +385,7 @@ def error_visual(prediction: dict[str, Any], target: dict[str, Any], ablation: s
     else:
         difference = np.abs(to_numpy(prediction[ablation]) - to_numpy(target[ablation]))
         scalar = np.mean(difference, axis=0)
-    return scalar_visual(scalar)
+    return scalar
 
 
 def run_ablation(
@@ -407,6 +411,10 @@ def run_ablation(
         after_prediction = renderer.render_all(stepped, track=False)
         after_losses = calculate_losses(after_prediction, target)
 
+    before_error = error_scalar(prediction, target, ablation)
+    after_error = error_scalar(after_prediction, target, ablation)
+    shared_error_scale = max(float(np.max(before_error)), float(np.max(after_error)), 1e-8)
+
     result = {
         "label": ABLATION_LABELS[ablation],
         "loss_before": float(selected.detach().item()),
@@ -415,8 +423,8 @@ def run_ablation(
         "gradients": gradients,
         "screen_gradients": screen_gradients,
         "images": {
-            "error_before": png_data_url(error_visual(prediction, target, ablation)),
-            "error_after": png_data_url(error_visual(after_prediction, target, ablation)),
+            "error_before": png_data_url(scalar_visual(before_error, maximum=shared_error_scale)),
+            "error_after": png_data_url(scalar_visual(after_error, maximum=shared_error_scale)),
         },
     }
     return result, prediction, after_prediction
@@ -442,13 +450,20 @@ def summarize_scene(
 
     target_coverage = to_numpy(target["coverage"])
     predicted_coverage = to_numpy(first_prediction["coverage"])
+    target_inverse_depth = to_numpy(target["inverse_depth"])
+    predicted_inverse_depth = to_numpy(first_prediction["inverse_depth"])
+    inverse_depth_scale = max(
+        float(np.max(target_inverse_depth)),
+        float(np.max(predicted_inverse_depth)),
+        1e-8,
+    )
     shared_images = {
         "target_rgb": png_data_url(rgb_composite(to_numpy(target["rgb"]), target_coverage)),
         "student_rgb": png_data_url(rgb_composite(to_numpy(first_prediction["rgb"]), predicted_coverage)),
         "target_coverage": png_data_url(np.repeat(target_coverage.transpose(1, 2, 0), 3, axis=2)),
         "student_coverage": png_data_url(np.repeat(predicted_coverage.transpose(1, 2, 0), 3, axis=2)),
-        "target_inverse_depth": png_data_url(scalar_visual(to_numpy(target["inverse_depth"]))),
-        "student_inverse_depth": png_data_url(scalar_visual(to_numpy(first_prediction["inverse_depth"]))),
+        "target_inverse_depth": png_data_url(scalar_visual(target_inverse_depth, maximum=inverse_depth_scale)),
+        "student_inverse_depth": png_data_url(scalar_visual(predicted_inverse_depth, maximum=inverse_depth_scale)),
         "target_normal": png_data_url(normal_visual(to_numpy(target["normal"]), target_coverage)),
         "student_normal": png_data_url(normal_visual(to_numpy(first_prediction["normal"]), predicted_coverage)),
     }
@@ -662,7 +677,7 @@ function renderSynthetic() {
   const screenRows=Object.entries(result.screen_gradients).map(([key,value])=>`<tr><td>${key}</td><td>${fmt(value)}</td></tr>`).join("");
   return `<div class="panel"><h2>${scene.label} · ${result.label}</h2><p>${scene.question}</p><div class="callout"><b>Capability verdict：${verdict.signal_capability_passed?'PASS':'FAIL'} · ${verdict.checks_passed}/${verdict.checks_total}</b><br>Naive Combined diagnostic step：${verdict.naive_combined_steps_reduced}/${verdict.naive_combined_steps_total} 场景下降；这不是最终 loss recipe。</div><div class="callout">预期：${scene.expected}</div>
   <div class="metric-grid"><div class="metric"><small>selected loss · before</small><b>${fmt(result.loss_before)}</b></div><div class="metric"><small>normalized step · after</small><b>${fmt(result.loss_after)}</b></div><div class="metric"><small>relative change</small><b>${pct((result.loss_after-result.loss_before)/Math.max(result.loss_before,1e-12))}</b></div><div class="metric"><small>scene checks</small>${checks}</div></div>
-  <div class="images"><figure><img src="${scene.shared_images.target_rgb}"><figcaption>Target RGB · checker composite</figcaption></figure><figure><img src="${scene.shared_images.student_rgb}"><figcaption>Student RGB · checker composite</figcaption></figure><figure><img src="${result.images.error_before}"><figcaption>${result.label} error · before</figcaption></figure><figure><img src="${result.images.error_after}"><figcaption>${result.label} error · after one normalized step</figcaption></figure></div>
+  <div class="images"><figure><img src="${scene.shared_images.target_rgb}"><figcaption>Target RGB · checker composite</figcaption></figure><figure><img src="${scene.shared_images.student_rgb}"><figcaption>Student RGB · checker composite</figcaption></figure><figure><img src="${result.images.error_before}"><figcaption>${result.label} error · before · shared scale</figcaption></figure><figure><img src="${result.images.error_after}"><figcaption>${result.label} error · after · shared scale</figcaption></figure></div><div class="muted">Error heatmap：blue = 0，yellow = high；before / after 使用同一 color scale，可以直接比较亮度。</div>
   <h3>Geometry moments</h3><div class="images"><figure><img src="${scene.shared_images.target_coverage}"><figcaption>Target Coverage</figcaption></figure><figure><img src="${scene.shared_images.student_coverage}"><figcaption>Student Coverage</figcaption></figure><figure><img src="${scene.shared_images.target_inverse_depth}"><figcaption>Target inverse-Z</figcaption></figure><figure><img src="${scene.shared_images.student_inverse_depth}"><figcaption>Student inverse-Z</figcaption></figure><figure><img src="${scene.shared_images.target_normal}"><figcaption>Target premultiplied Normal</figcaption></figure><figure><img src="${scene.shared_images.student_normal}"><figcaption>Student premultiplied Normal</figcaption></figure></div>
   <h3>Parameter gradient</h3><table><thead><tr><th>parameter</th><th>L2 norm</th><th>focus Gaussian descent direction</th></tr></thead><tbody>${gradRows}</tbody></table>
   <h3>Screen-space density gradient by pass</h3><table><thead><tr><th>pass tensor</th><th>L2 norm</th></tr></thead><tbody>${screenRows}</tbody></table>
