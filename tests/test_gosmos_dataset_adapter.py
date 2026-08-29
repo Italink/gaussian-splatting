@@ -275,12 +275,18 @@ class DatasetAdapterTests(unittest.TestCase):
             capabilities["contracts"]["supervision_profiles"],
         )
         self.assertEqual(
+            ["gosmos-source-aware-density/draft-1"],
+            capabilities["contracts"]["density_policies"],
+        )
+        self.assertEqual(
             [RASTERIZER_CONTRACT], capabilities["contracts"]["rasterizers"]
         )
         self.assertIn("deterministic_surface_queries", capabilities["features"])
         self.assertIn("native_raster_geometry_moments", capabilities["features"])
         self.assertIn("exact_geometry_supervision_draft", capabilities["features"])
         self.assertIn("typed_density_evidence", capabilities["features"])
+        self.assertIn("source_aware_density_draft", capabilities["features"])
+        self.assertIn("atomic_mutation_plan_v1", capabilities["features"])
 
     def test_cli_validates_native_dataset_and_never_falls_back_to_colmap(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

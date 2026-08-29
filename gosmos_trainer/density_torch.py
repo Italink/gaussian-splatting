@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+
+from .density import (
+    MUTATION_PLAN_SCHEMA,
+    DensityContractError,
+    GaussianMetadata,
+    GaussianSnapshot,
+    GaussianState,
+    GaussianTrainable,
+    MutationPlan,
+    validate_mutation_plan,
+)
+
+_GROUP_ATTRIBUTES = {
+    "xyz": "_xyz",
+    "f_dc": "_features_dc",
+    "f_rest": "_features_rest",
+    "opacity": "_opacity",
+    "scaling": "_scaling",
+    "rotation": "_rotation",
+}
+
+
+def install_initial_snapshot(
+    model: Any,
+    snapshot: GaussianSnapshot,
+    camera_infos: list[Any] | tuple[Any, ...],
+    *,
+    device: str | torch.device = "cuda",
+    spatial_lr_scale: float = 1.0,
+) -> tuple[GaussianMetadata, ...]:
+    if model.optimizer is not None:
+        raise DensityContractError(
+            "atomic_state_invalid",
+            "Initial snapshot must be installed before training setup",
+        )
+    ordered = tuple(
+        sorted(snapshot.gaussians, key=lambda item: item.metadata.stable_id)
+    )
+    if not ordered:
+        raise DensityContractError("initialization_failed", "Initial snapshot is empty")
+    target_device = torch.device(device)
+    rows = _all_parameter_rows(ordered, target_device, torch.float32)
+    for name, attribute in _GROUP_ATTRIBUTES.items():
+        setattr(model, attribute, nn.Parameter(rows[name].requires_grad_(True)))
+    count = len(ordered)
+    model.max_radii2D = torch.zeros(count, device=target_device)
+    model.xyz_gradient_accum = torch.zeros((count, 1), device=target_device)
+    model.denom = torch.zeros((count, 1), device=target_device)
+    model.tmp_radii = torch.zeros(count, device=target_device)
+    model.spatial_lr_scale = float(spatial_lr_scale)
+    model.exposure_mapping = {
+        camera.image_name: index for index, camera in enumerate(camera_infos)
+    }
+    model.pretrained_exposures = None
+    exposure = torch.eye(3, 4, device=target_device)[None].repeat(
+        len(camera_infos), 1, 1
+    )
+    model._exposure = nn.Parameter(exposure.requires_grad_(True))
+    return tuple(item.metadata for item in ordered)
+
+
+def snapshot_from_gaussian_model(
+    model: Any,
+    metadata: tuple[GaussianMetadata, ...],
+    *,
+    cycle: int,
+) -> GaussianSnapshot:
+    count = int(model.get_xyz.shape[0])
+    if len(metadata) != count:
+        raise DensityContractError(
+            "atomic_state_invalid", "Gaussian metadata does not match model rows"
+        )
+    position = model.get_xyz.detach().cpu()
+    sh_dc = model.get_features_dc.detach().reshape(count, 3).cpu()
+    sh_rest = (
+        model.get_features_rest.detach()
+        .transpose(1, 2)
+        .flatten(start_dim=1)
+        .cpu()
+    )
+    opacity = model._opacity.detach().reshape(count).cpu()
+    scale = model.get_scaling.detach().cpu()
+    rotation = model.get_rotation.detach().cpu()
+    gaussians = []
+    for index, item_metadata in enumerate(metadata):
+        gaussians.append(
+            GaussianState(
+                trainable=GaussianTrainable(
+                    position=tuple(float(value) for value in position[index]),
+                    sh_dc=tuple(float(value) for value in sh_dc[index]),
+                    sh_rest=tuple(float(value) for value in sh_rest[index]),
+                    opacity_logit=float(opacity[index]),
+                    scale=tuple(float(value) for value in scale[index]),
+                    rotation_wxyz=tuple(float(value) for value in rotation[index]),
+                ),
+                metadata=item_metadata,
+            )
+        )
+    return GaussianSnapshot(cycle=cycle, gaussians=tuple(gaussians))
+
+
+def apply_plan_to_gaussian_model(
+    model: Any,
+    metadata: tuple[GaussianMetadata, ...],
+    plan: MutationPlan,
+    *,
+    commit_hook: Callable[[int, str], None] | None = None,
+) -> tuple[GaussianMetadata, ...]:
+    if plan.schema != MUTATION_PLAN_SCHEMA or model.optimizer is None:
+        raise DensityContractError(
+            "plan_invalid", "Torch mutation apply is unavailable"
+        )
+    if len(metadata) != plan.active_before:
+        raise DensityContractError(
+            "plan_invalid", "Mutation Plan does not match Gaussian metadata"
+        )
+    final = validate_mutation_plan(
+        plan, tuple(item.stable_id for item in metadata)
+    )
+    old_index = {item.stable_id: index for index, item in enumerate(metadata)}
+
+    groups = {group.get("name"): group for group in model.optimizer.param_groups}
+    if set(groups) != set(_GROUP_ATTRIBUTES) or any(
+        len(group["params"]) != 1 for group in groups.values()
+    ):
+        raise DensityContractError(
+            "atomic_state_invalid", "Optimizer parameter groups are invalid"
+        )
+    candidates = {}
+    candidate_states = {}
+    for name in _GROUP_ATTRIBUTES:
+        group = groups[name]
+        old_parameter = group["params"][0]
+        rows = []
+        for gaussian in final:
+            previous = old_index.get(gaussian.metadata.stable_id)
+            if previous is None:
+                rows.append(_parameter_row(name, gaussian, old_parameter))
+            else:
+                rows.append(old_parameter.detach()[previous : previous + 1].clone())
+        values = torch.cat(rows, dim=0) if rows else old_parameter.detach()[:0].clone()
+        candidate = nn.Parameter(values.contiguous().requires_grad_(True))
+        candidates[name] = candidate
+        candidate_states[name] = _migrate_optimizer_state(
+            model.optimizer.state.get(old_parameter),
+            old_parameter,
+            candidate,
+            final,
+            old_index,
+        )
+
+    old_parameters = {
+        name: groups[name]["params"][0] for name in _GROUP_ATTRIBUTES
+    }
+    old_attributes = {
+        attribute: getattr(model, attribute)
+        for attribute in _GROUP_ATTRIBUTES.values()
+    }
+    old_optimizer_state = dict(model.optimizer.state)
+    old_auxiliary = {
+        name: getattr(model, name, None)
+        for name in ("max_radii2D", "xyz_gradient_accum", "denom", "tmp_radii")
+    }
+    try:
+        for index, (name, attribute) in enumerate(_GROUP_ATTRIBUTES.items()):
+            old_parameter = old_parameters[name]
+            model.optimizer.state.pop(old_parameter, None)
+            groups[name]["params"][0] = candidates[name]
+            if candidate_states[name] is not None:
+                model.optimizer.state[candidates[name]] = candidate_states[name]
+            setattr(model, attribute, candidates[name])
+            if commit_hook is not None:
+                commit_hook(index, name)
+        count = len(final)
+        device = candidates["xyz"].device
+        dtype = candidates["xyz"].dtype
+        model.max_radii2D = torch.zeros(count, device=device, dtype=dtype)
+        model.xyz_gradient_accum = torch.zeros((count, 1), device=device, dtype=dtype)
+        model.denom = torch.zeros((count, 1), device=device, dtype=dtype)
+        model.tmp_radii = torch.zeros(count, device=device, dtype=dtype)
+    except Exception:
+        for name, attribute in _GROUP_ATTRIBUTES.items():
+            groups[name]["params"][0] = old_parameters[name]
+            setattr(model, attribute, old_attributes[attribute])
+        model.optimizer.state.clear()
+        model.optimizer.state.update(old_optimizer_state)
+        for name, value in old_auxiliary.items():
+            setattr(model, name, value)
+        raise
+    return tuple(item.metadata for item in final)
+
+
+def _all_parameter_rows(
+    gaussians: tuple[GaussianState, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict[str, Tensor]:
+    prototype = SimpleNamespace(device=device, dtype=dtype)
+    grouped = {name: [] for name in _GROUP_ATTRIBUTES}
+    for gaussian in gaussians:
+        for name in grouped:
+            grouped[name].append(_parameter_row(name, gaussian, prototype))
+    return {name: torch.cat(rows, dim=0) for name, rows in grouped.items()}
+
+
+def _parameter_row(name: str, gaussian: GaussianState, like: Any) -> Tensor:
+    trainable = gaussian.trainable
+    if name == "xyz":
+        value = [trainable.position]
+    elif name == "f_dc":
+        value = [[trainable.sh_dc]]
+    elif name == "f_rest":
+        coefficients = len(trainable.sh_rest) // 3
+        if coefficients * 3 != len(trainable.sh_rest):
+            raise DensityContractError("invalid_snapshot", "SH rest shape is invalid")
+        value = torch.tensor(
+            trainable.sh_rest, device=like.device, dtype=like.dtype
+        ).reshape(1, 3, coefficients).transpose(1, 2)
+        return value.contiguous()
+    elif name == "opacity":
+        value = [[trainable.opacity_logit]]
+    elif name == "scaling":
+        value = [[_log_scale(scale) for scale in trainable.scale]]
+    elif name == "rotation":
+        value = [trainable.rotation_wxyz]
+    else:
+        raise DensityContractError(
+            "atomic_state_invalid", f"Unknown tensor group {name}"
+        )
+    return torch.tensor(value, device=like.device, dtype=like.dtype)
+
+
+def _log_scale(value: float) -> float:
+    if not math.isfinite(value) or value <= 0.0:
+        raise DensityContractError("invalid_snapshot", "Gaussian scale is invalid")
+    return math.log(value)
+
+
+def _migrate_optimizer_state(
+    state: dict[str, Any] | None,
+    old_parameter: Tensor,
+    new_parameter: Tensor,
+    final: tuple[GaussianState, ...],
+    old_index: dict[str, int],
+) -> dict[str, Any] | None:
+    if state is None:
+        return None
+    migrated = {}
+    for key, value in state.items():
+        if isinstance(value, Tensor) and value.shape == old_parameter.shape:
+            result = torch.zeros_like(new_parameter)
+            for new_index, gaussian in enumerate(final):
+                previous = old_index.get(gaussian.metadata.stable_id)
+                if previous is not None:
+                    result[new_index] = value[previous]
+            migrated[key] = result
+        elif isinstance(value, Tensor):
+            migrated[key] = value.clone()
+        else:
+            migrated[key] = value
+    return migrated

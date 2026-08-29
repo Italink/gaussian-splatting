@@ -11,7 +11,19 @@ Trainer capability 现在声明 `rasterizers = ["gosmos-raster-moments/v1"]`。p
 - `attribution.projected_footprint`：由 native radius 得到的 pixel footprint。
 - `attribution.means2D.grad`：backward 后的 screen-space optimization pressure。
 
-当前层不启用任何 supervision profile，也不改变 density policy；loss/policy 在后续 versioned contract 中接入。
+`gosmos-exact-geometry/draft-1` 使用这些 outputs 形成 differentiable loss、typed diagnostics 与 `Density Evidence`。`gosmos-source-aware-density/draft-1` 再消费 immutable snapshot/evidence/surface/phase/budget，返回 declarative `Mutation Plan`；三个层次不能直接修改彼此 state。
+
+## Source-Aware Density Policy
+
+`gosmos_trainer.density` 提供 geometry-aware initialization 与 deterministic allocation：
+
+- Initial Gaussians 从 `CandidatePool` 在 target budget 内按 source priority 与 stable source ID admission；position 保持在 source surface，local-Z 对齐 normal，tangent 缺失时使用 deterministic orthonormal fallback。
+- Tangential/normal scale 分离，SH DC 来自 source BaseColor，higher-order SH 为零，opacity 使用 profile-owned neutral value。Priority 不进入 loss、opacity 或 scale。
+- Multi-view evidence 按 RGB、Coverage、depth、normal、shell、free-space 与 optimization pressure 分别累计 support；不足三个 views 或两个 strata 时不执行 ordinary mutation。
+- Policy 只产生 keep/clone/split/reseed/prune plan。Invalid 与 persistent hard-shell state 先处理；随后 donor-first 满足 persistent `Surface Demand`，最后才按 priority 与 stable ID tie-break。
+- `BudgetEnvelope` 同时验证 cycle-end target 与 atomic-apply peak；没有 donor/capacity 时输出 saturation 与 unmet demand，不 silent growth。
+- Checkpoint 保存 stable IDs、lineage、anchors、priority、cooldown/grace、evidence window、budget、environment fingerprint 与 RNG state；相同输入可重放 byte-equivalent ordered plan。
+- `apply_mutation_plan` 先验证纯 NumPy candidate state；`density_torch.apply_plan_to_gaussian_model` 再原子替换真实 `GaussianModel` parameter groups 并迁移 Adam state。失败完整 rollback。内部 metadata 与 optimizer evidence 不进入 standard Graphdeco PLY。
 
 `gosmos_trainer.dataset` 是 `gosmos-model-to-gs/v1` 的唯一 Trainer-side Dataset authority。它不调用 Graphdeco COLMAP/Blender reader，也不估计 camera、depth、Coverage 或 material semantics。
 
