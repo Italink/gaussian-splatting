@@ -58,6 +58,10 @@ nearest = dataset.surface_query.nearest(points_training_meters[0])
 
 `SurfaceQuery` 使用 deterministic median BVH；相同距离按最低 triangle index tie-break，并提供 `nearest_brute_force` 作为 CPU reference。
 
+## Resource Collector
+
+`process_resource_collector_v1` 在 structured `resource` events 与 final Trainer result 中报告 trainer wall time、当前/peak process RAM、当前/peak CUDA allocated/reserved bytes、设备总量与设备全局 used bytes。Acceptance 的 process VRAM gate 使用 process-level CUDA peak，不能用整张 GPU 的全局 used bytes 替代；collector 失败会产生 `resource_collection_failed`，不会缺字段降级继续。
+
 ## View split
 
 Split 是 adapter contract 的 deterministic derivation，不修改 exported camera order：

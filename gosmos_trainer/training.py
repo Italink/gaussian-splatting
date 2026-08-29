@@ -23,6 +23,7 @@ from .density import (
     phase_from_supervision,
 )
 from .events import EventWriter
+from .resources import ResourceCollectionError, TrainingResourceCollector
 from .supervision import (
     ExactGeometrySupervisionProfile,
     RasterAttribution,
@@ -57,6 +58,7 @@ class TrainingSummary:
     dataset_sha256: str
     supervision_fingerprint: str
     density_fingerprint: str
+    resources: dict[str, int | float]
 
 
 def _training_arguments(total_updates: int) -> SimpleNamespace:
@@ -583,6 +585,8 @@ def execute_training(
             retryable=True,
         )
 
+    resource_collector = TrainingResourceCollector()
+
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     try:
         import torch
@@ -617,6 +621,7 @@ def execute_training(
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.cuda.reset_peak_memory_stats()
 
     extent = _asset_extent(dataset)
     profile: ExactGeometrySupervisionProfile = load_supervision_profile(
@@ -783,15 +788,17 @@ def execute_training(
             },
         )
         if completed == total_updates or completed % max(1, total_updates // 10) == 0:
-            free, total = torch.cuda.mem_get_info()
+            try:
+                resources = resource_collector.sample(torch)
+            except ResourceCollectionError as error:
+                raise TrainingError("resource_collection_failed", str(error)) from error
             writer.emit(
                 "resource",
                 {
                     "update": completed,
-                    "gpu_memory_used_bytes": int(total - free),
-                    "gpu_memory_total_bytes": int(total),
                     "gaussians": len(metadata),
                     "peak_gaussians": peak_gaussians,
+                    **resources,
                 },
             )
 
@@ -807,6 +814,10 @@ def execute_training(
     )
     _write_ply(model, ply_path)
     gaussian_count = validate_standard_ply(ply_path, target_budget, peak_budget)
+    try:
+        final_resources = resource_collector.sample(torch)
+    except ResourceCollectionError as error:
+        raise TrainingError("resource_collection_failed", str(error)) from error
     result_document = {
         "schema": TRAINER_RESULT_SCHEMA,
         "status": "succeeded",
@@ -821,6 +832,7 @@ def execute_training(
         "gaussian_count": gaussian_count,
         "peak_gaussian_count": peak_gaussians,
         "final_loss": final_loss,
+        "resources": final_resources,
         "ply": str(ply_path),
         "checkpoint": str(checkpoint_path),
     }
@@ -855,4 +867,5 @@ def execute_training(
         dataset_sha256=dataset.dataset_sha256,
         supervision_fingerprint=profile_fingerprint,
         density_fingerprint=density.fingerprint,
+        resources=final_resources,
     )

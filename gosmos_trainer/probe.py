@@ -173,6 +173,7 @@ def build_capabilities(
         "geometry_aware_initialization",
         "visible_multiview_appearance_initialization",
         "atomic_mutation_plan_v1",
+        "process_resource_collector_v1",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,
