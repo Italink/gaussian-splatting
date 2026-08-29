@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from .contract import CHECKPOINT_SCHEMA, OUTPUT_PROFILE, ContractError, sha256_json
-from .dataset import GosmosDataset
+from .dataset import CandidatePool, GosmosDataset
 from .density import (
     BudgetEnvelope,
     GaussianMetadata,
@@ -97,16 +97,116 @@ def _asset_extent(dataset: GosmosDataset) -> float:
     return extent
 
 
-def _candidate_sources(dataset: GosmosDataset, torch: Any) -> tuple[Any, ...]:
-    if len(dataset.candidates.positions) == 1:
+_APPEARANCE_COVERAGE_FLOOR = 0.05
+_APPEARANCE_RELATIVE_INVERSE_DEPTH_TOLERANCE = 0.05
+
+
+def _appearance_initialized_pool(
+    dataset: GosmosDataset,
+) -> tuple[CandidatePool, int, int]:
+    pool = dataset.candidates
+    positions = pool.positions.astype(np.float64, copy=False)
+    count = len(positions)
+    accumulated_color = np.zeros((count, 3), dtype=np.float64)
+    accumulated_weight = np.zeros(count, dtype=np.float64)
+    train_views = tuple(view for view in dataset.views if view.split == "train")
+    if not train_views:
+        train_views = dataset.views
+
+    for record in train_views:
+        target = dataset.load_view(record.camera_index)
+        camera = target.camera
+        camera_points = positions @ camera.rotation_rows.T + camera.translation
+        depth = camera_points[:, 2]
+        front = np.flatnonzero(depth > 0.0)
+        if len(front) == 0:
+            continue
+        projected_x = (
+            camera.fx * camera_points[front, 0] / depth[front] + camera.cx
+        )
+        projected_y = (
+            camera.fy * camera_points[front, 1] / depth[front] + camera.cy
+        )
+        finite = np.isfinite(projected_x) & np.isfinite(projected_y)
+        front = front[finite]
+        pixel_x = np.floor(projected_x[finite]).astype(np.int64)
+        pixel_y = np.floor(projected_y[finite]).astype(np.int64)
+        inside = (
+            (pixel_x >= 0)
+            & (pixel_x < camera.width)
+            & (pixel_y >= 0)
+            & (pixel_y < camera.height)
+        )
+        candidate_indices = front[inside]
+        pixel_x = pixel_x[inside]
+        pixel_y = pixel_y[inside]
+        if len(candidate_indices) == 0:
+            continue
+
+        coverage = target.coverage[pixel_y, pixel_x].astype(np.float64)
+        target_inverse_depth = (
+            target.premultiplied_inverse_depth[pixel_y, pixel_x]
+            / np.maximum(coverage, 1.0e-12)
+        )
+        candidate_inverse_depth = 1.0 / depth[candidate_indices]
+        relative_depth_error = np.abs(
+            candidate_inverse_depth - target_inverse_depth
+        ) / np.maximum(target_inverse_depth, 1.0e-12)
+        visible = (
+            (coverage > _APPEARANCE_COVERAGE_FLOOR)
+            & (
+                relative_depth_error
+                <= _APPEARANCE_RELATIVE_INVERSE_DEPTH_TOLERANCE
+            )
+        )
+        candidate_indices = candidate_indices[visible]
+        if len(candidate_indices) == 0:
+            continue
+        weights = coverage[visible]
+        conditional_color = (
+            target.premultiplied_color[pixel_y[visible], pixel_x[visible]]
+            / weights[:, None]
+        )
+        accumulated_color[candidate_indices] += conditional_color * weights[:, None]
+        accumulated_weight[candidate_indices] += weights
+
+    observed = accumulated_weight > 0.0
+    colors = pool.colors.astype(np.float64) / 255.0
+    colors[observed] = (
+        accumulated_color[observed] / accumulated_weight[observed, None]
+    )
+    for material_index in np.unique(pool.material_indices[~observed]):
+        fallback = (~observed) & (pool.material_indices == material_index)
+        references = observed & (pool.material_indices == material_index)
+        if references.any():
+            colors[fallback] = np.average(
+                colors[references],
+                axis=0,
+                weights=accumulated_weight[references],
+            )
+
+    quantized = np.clip(np.rint(colors * 255.0), 0.0, 255.0).astype(np.uint8)
+    quantized.setflags(write=False)
+    initialized = CandidatePool(
+        positions=pool.positions,
+        normals=pool.normals,
+        colors=quantized,
+        material_indices=pool.material_indices,
+        priorities=pool.priorities,
+    )
+    return initialized, int(observed.sum()), len(train_views)
+
+
+def _candidate_sources(pool: CandidatePool, torch: Any) -> tuple[Any, ...]:
+    if len(pool.positions) == 1:
         return candidate_sources_from_pool(
-            dataset.candidates, np.asarray([1.0e-3], dtype=np.float64)
+            pool, np.asarray([1.0e-3], dtype=np.float64)
         )
     try:
         from simple_knn._C import distCUDA2
 
         positions = torch.tensor(
-            np.array(dataset.candidates.positions, copy=True),
+            np.array(pool.positions, copy=True),
             device="cuda",
             dtype=torch.float32,
         ).contiguous()
@@ -120,7 +220,7 @@ def _candidate_sources(dataset: GosmosDataset, torch: Any) -> tuple[Any, ...]:
             f"Unable to compute scalable candidate spacing: {error}",
             retryable=True,
         ) from error
-    return candidate_sources_from_pool(dataset.candidates, spacings)
+    return candidate_sources_from_pool(pool, spacings)
 
 
 def _build_render_cameras(
@@ -539,8 +639,21 @@ def execute_training(
     model = GaussianModel(3, optimizer_type="default")
     resume = document["resume"]["checkpoint"]
     if resume is None:
+        appearance_pool, observed_candidates, appearance_views = (
+            _appearance_initialized_pool(dataset)
+        )
+        writer.emit(
+            "lifecycle",
+            {
+                "state": "appearance_initialized",
+                "observed_candidates": observed_candidates,
+                "fallback_candidates": len(appearance_pool.positions)
+                - observed_candidates,
+                "train_views": appearance_views,
+            },
+        )
         initial = density.initialize(
-            _candidate_sources(dataset, torch), budget, max_sh_degree=3
+            _candidate_sources(appearance_pool, torch), budget, max_sh_degree=3
         )
         metadata = install_initial_snapshot(model, initial, cameras)
         model.training_setup(arguments)

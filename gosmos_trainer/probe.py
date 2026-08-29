@@ -171,6 +171,7 @@ def build_capabilities(
         "dual_band_surface_shell",
         "source_aware_density_draft",
         "geometry_aware_initialization",
+        "visible_multiview_appearance_initialization",
         "atomic_mutation_plan_v1",
     ]
     surface = {

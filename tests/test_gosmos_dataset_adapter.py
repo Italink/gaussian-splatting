@@ -287,6 +287,9 @@ class DatasetAdapterTests(unittest.TestCase):
         self.assertIn("exact_geometry_supervision_draft", capabilities["features"])
         self.assertIn("typed_density_evidence", capabilities["features"])
         self.assertIn("source_aware_density_draft", capabilities["features"])
+        self.assertIn(
+            "visible_multiview_appearance_initialization", capabilities["features"]
+        )
         self.assertIn("atomic_mutation_plan_v1", capabilities["features"])
 
     def test_cli_validates_native_dataset_and_never_falls_back_to_colmap(self) -> None:
