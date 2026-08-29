@@ -6,6 +6,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -29,7 +30,7 @@ from gosmos_trainer.dataset import (
     load_dataset,
 )
 from gosmos_trainer.events import EventWriter
-from gosmos_trainer.probe import build_capabilities
+from gosmos_trainer.probe import build_capabilities, collect_environment
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures"
 DATASET_FIXTURE = FIXTURE_ROOT / "gosmos_model_to_gs_v1"
@@ -295,20 +296,27 @@ class DatasetAdapterTests(unittest.TestCase):
                 json.dumps(make_request(DATASET_FIXTURE.resolve())), encoding="utf-8"
             )
             stream = io.StringIO()
-            with patch(
-                "gosmos_trainer.cli.build_capabilities",
-                return_value=make_capabilities(),
+            summary = SimpleNamespace(
+                ply_path=Path(temporary) / "point_cloud.ply",
+                result_path=Path(temporary) / "trainer-result.json",
+            )
+            with (
+                patch(
+                    "gosmos_trainer.cli.build_capabilities",
+                    return_value=make_capabilities(),
+                ),
+                patch("gosmos_trainer.training.execute_training", return_value=summary),
             ):
                 exit_code = run_request(request_path, EventWriter(stream))
             events = [json.loads(line) for line in stream.getvalue().splitlines()]
-            self.assertEqual(4, exit_code)
+            self.assertEqual(0, exit_code)
             self.assertTrue(
                 any(
                     event["payload"].get("state") == "dataset_validated"
                     for event in events
                 )
             )
-            self.assertEqual("trainer_not_implemented", events[-2]["payload"]["code"])
+            self.assertEqual("succeeded", events[-1]["payload"]["status"])
 
             colmap_root = Path(temporary) / "colmap"
             (colmap_root / "sparse" / "0").mkdir(parents=True)
@@ -324,6 +332,120 @@ class DatasetAdapterTests(unittest.TestCase):
             events = [json.loads(line) for line in stream.getvalue().splitlines()]
             self.assertEqual(2, exit_code)
             self.assertEqual("dataset_missing", events[-2]["payload"]["code"])
+
+    def test_exact_training_smoke_writes_and_validates_standard_ply(self) -> None:
+        repository = Path(__file__).resolve().parent.parent
+        environment = collect_environment()
+        if not (
+            environment.get("cuda_available")
+            and environment.get("imports_ok")
+            and environment.get("smoke_ok")
+        ):
+            self.skipTest("CUDA Trainer environment is unavailable")
+        capabilities = build_capabilities(
+            repository,
+            source={
+                "commit": "training-smoke",
+                "nested_revisions": [],
+                "remote_url": "test",
+                "dirty": False,
+            },
+            environment=environment,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            document = make_request(DATASET_FIXTURE.resolve())
+            document["output"]["path"] = str(root / "output")
+            document["training"]["fixed_updates"] = 3
+            document["training"]["budget"] = {"target": 1, "peak": 1}
+            document["trainer_fingerprint"] = {
+                "schema": "gosmos-trainer-fingerprint/v1",
+                "commit": capabilities["source"]["commit"],
+                "capability_sha256": capabilities["capability_sha256"],
+                "license_sha256": capabilities["license"]["sha256"],
+                "nested_revisions": capabilities["source"]["nested_revisions"],
+            }
+            document["request_sha256"] = request_sha256(document)
+            request_path = root / "request.json"
+            request_path.write_text(json.dumps(document), encoding="utf-8")
+            stream = io.StringIO()
+            with patch(
+                "gosmos_trainer.cli.build_capabilities", return_value=capabilities
+            ):
+                exit_code = run_request(request_path, EventWriter(stream))
+            events = [json.loads(line) for line in stream.getvalue().splitlines()]
+            self.assertEqual(
+                0,
+                exit_code,
+                next(
+                    (
+                        event["payload"]
+                        for event in events
+                        if event["type"] == "failure"
+                    ),
+                    None,
+                ),
+            )
+            self.assertEqual("succeeded", events[-1]["payload"]["status"])
+            ply_path = (
+                root / "output" / "point_cloud" / "iteration_3" / "point_cloud.ply"
+            )
+            self.assertTrue(ply_path.is_file())
+            from gosmos_trainer.training import validate_standard_ply
+
+            self.assertEqual(1, validate_standard_ply(ply_path, 1, 1))
+            self.assertTrue((root / "output" / "trainer-result.json").is_file())
+            self.assertTrue(
+                (root / "output" / "checkpoints" / "iteration_3.pt").is_file()
+            )
+            checkpoint = root / "output" / "checkpoints" / "iteration_3.pt"
+            document["resume"]["checkpoint"] = str(checkpoint)
+            document["request_sha256"] = request_sha256(document)
+            request_path.write_text(json.dumps(document), encoding="utf-8")
+            resumed_stream = io.StringIO()
+            with patch(
+                "gosmos_trainer.cli.build_capabilities", return_value=capabilities
+            ):
+                resumed_code = run_request(request_path, EventWriter(resumed_stream))
+            resumed_events = [
+                json.loads(line) for line in resumed_stream.getvalue().splitlines()
+            ]
+            self.assertEqual(
+                0,
+                resumed_code,
+                next(
+                    (
+                        event["payload"]
+                        for event in resumed_events
+                        if event["type"] == "failure"
+                    ),
+                    None,
+                ),
+            )
+            self.assertTrue(
+                any(
+                    event["payload"].get("state") == "resumed"
+                    for event in resumed_events
+                )
+            )
+
+            document["training"]["seed"] += 1
+            document["request_sha256"] = request_sha256(document)
+            request_path.write_text(json.dumps(document), encoding="utf-8")
+            incompatible_stream = io.StringIO()
+            with patch(
+                "gosmos_trainer.cli.build_capabilities", return_value=capabilities
+            ):
+                incompatible_code = run_request(
+                    request_path, EventWriter(incompatible_stream)
+                )
+            incompatible_events = [
+                json.loads(line) for line in incompatible_stream.getvalue().splitlines()
+            ]
+            self.assertEqual(4, incompatible_code)
+            self.assertEqual(
+                "checkpoint_incompatible", incompatible_events[-2]["payload"]["code"]
+            )
 
 
 if __name__ == "__main__":

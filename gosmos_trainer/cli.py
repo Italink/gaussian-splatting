@@ -63,16 +63,29 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
             "candidates": len(dataset.candidates.positions),
         },
     )
+    try:
+        from .training import execute_training
+
+        summary = execute_training(document, dataset, capabilities, event_writer)
+    except Exception as error:  # noqa: BLE001
+        code = getattr(error, "code", "training_failed")
+        retryable = bool(getattr(error, "retryable", False))
+        event_writer.emit(
+            "failure",
+            {"code": code, "message": str(error), "retryable": retryable},
+        )
+        event_writer.emit("terminal", {"status": "failed", "exit_code": 4})
+        return 4
     event_writer.emit(
-        "failure",
+        "terminal",
         {
-            "code": "trainer_not_implemented",
-            "message": "The contract entry point is ready, but exact-geometry training is not implemented",
-            "retryable": False,
+            "status": "succeeded",
+            "exit_code": 0,
+            "ply": str(summary.ply_path),
+            "result": str(summary.result_path),
         },
     )
-    event_writer.emit("terminal", {"status": "failed", "exit_code": 4})
-    return 4
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
