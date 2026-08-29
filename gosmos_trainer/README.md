@@ -1,5 +1,18 @@
 # Gosmos Trainer Adapter
 
+## Native Raster Geometry Moments
+
+Trainer capability 现在声明 `rasterizers = ["gosmos-raster-moments/v1"]`。preflight 会读取 native extension 的 `rasterizer_contract()`；Python/native ABI 不匹配时 `ready=false`，geometry path 也会 fail closed。
+
+`gaussian_renderer.render(..., geometry_moments=True)` 返回 `render`、`alpha`、`inverse_depth_moment`、`normal_moment`、`inverse_depth_second_moment` 与 `attribution`。所有 moments 来自同一个 raster pass：
+
+- `attribution.visibility`：per-Gaussian visible flag。
+- `attribution.contribution`：per-Gaussian accumulated compositing weight。
+- `attribution.projected_footprint`：由 native radius 得到的 pixel footprint。
+- `attribution.means2D.grad`：backward 后的 screen-space optimization pressure。
+
+当前层不启用任何 supervision profile，也不改变 density policy；loss/policy 在后续 versioned contract 中接入。
+
 `gosmos_trainer.dataset` 是 `gosmos-model-to-gs/v1` 的唯一 Trainer-side Dataset authority。它不调用 Graphdeco COLMAP/Blender reader，也不估计 camera、depth、Coverage 或 material semantics。
 
 ## Loading contract

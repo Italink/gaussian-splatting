@@ -16,6 +16,7 @@ from gosmos_trainer.contract import (
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
     OUTPUT_PROFILE,
+    RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
     ContractError,
     request_sha256,
@@ -270,7 +271,11 @@ class DatasetAdapterTests(unittest.TestCase):
         )
         self.assertEqual([DATASET_SCHEMA], capabilities["contracts"]["datasets"])
         self.assertEqual([], capabilities["contracts"]["supervision_profiles"])
+        self.assertEqual(
+            [RASTERIZER_CONTRACT], capabilities["contracts"]["rasterizers"]
+        )
         self.assertIn("deterministic_surface_queries", capabilities["features"])
+        self.assertIn("native_raster_geometry_moments", capabilities["features"])
 
     def test_cli_validates_native_dataset_and_never_falls_back_to_colmap(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

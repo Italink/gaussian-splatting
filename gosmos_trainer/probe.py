@@ -12,6 +12,7 @@ from .contract import (
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
     OUTPUT_PROFILE,
+    RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
     sha256_json,
 )
@@ -78,6 +79,8 @@ def collect_environment() -> dict[str, Any]:
         "imports_ok": False,
         "cuda_available": False,
         "smoke_ok": False,
+        "rasterizer_contract": "",
+        "rasterizer_contract_ok": False,
     }
     try:
         import torch
@@ -89,6 +92,11 @@ def collect_environment() -> dict[str, Any]:
             environment["gpu_name"] = torch.cuda.get_device_name(0)
         from simple_knn._C import distCUDA2
 
+        rasterizer = importlib.import_module("diff_gaussian_rasterization")
+        environment["rasterizer_contract"] = rasterizer.rasterizer_contract()
+        environment["rasterizer_contract_ok"] = (
+            environment["rasterizer_contract"] == RASTERIZER_CONTRACT
+        )
         importlib.import_module("gaussian_renderer")
         importlib.import_module("scene")
 
@@ -132,6 +140,7 @@ def build_capabilities(
     contracts = {
         "requests": [REQUEST_SCHEMA],
         "datasets": [DATASET_SCHEMA],
+        "rasterizers": [RASTERIZER_CONTRACT],
         "supervision_profiles": [],
         "density_policies": [],
         "output_profiles": [OUTPUT_PROFILE],
@@ -145,6 +154,8 @@ def build_capabilities(
         "native_dataset_adapter",
         "raw_png16_moments",
         "deterministic_surface_queries",
+        "native_raster_geometry_moments",
+        "raster_attribution_v1",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,
@@ -161,5 +172,6 @@ def build_capabilities(
             environment_value.get("imports_ok")
             and environment_value.get("cuda_available")
             and environment_value.get("smoke_ok")
+            and environment_value.get("rasterizer_contract_ok", True)
         ),
     }
