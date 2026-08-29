@@ -227,6 +227,21 @@ class DensityInitializationTests(unittest.TestCase):
             tuple(source.source_id for source in sources),
         )
 
+    def test_candidate_pool_adapter_accepts_precomputed_scalable_spacing(self):
+        sources = candidate_sources_from_pool(
+            _candidate_pool(), np.asarray([0.125, 0.25, 0.5], dtype=np.float64)
+        )
+        spacing_by_position = {
+            source.position: source.local_spacing_meters for source in sources
+        }
+        self.assertEqual(0.125, spacing_by_position[(0.0, 0.0, 0.0)])
+        self.assertEqual(0.25, spacing_by_position[(0.01, 0.0, 0.0)])
+        self.assertEqual(0.5, spacing_by_position[(0.02, 0.0, 0.0)])
+        with self.assertRaises(DensityContractError):
+            candidate_sources_from_pool(
+                _candidate_pool(), np.asarray([0.125, 0.0, 0.5])
+            )
+
 
 class DensityPolicyTests(unittest.TestCase):
     def setUp(self):

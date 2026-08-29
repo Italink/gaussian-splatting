@@ -495,7 +495,10 @@ def _validate_fingerprint(value: str, name: str) -> None:
         ) from error
 
 
-def candidate_sources_from_pool(pool: CandidatePool) -> tuple[CandidateSource, ...]:
+def candidate_sources_from_pool(
+    pool: CandidatePool,
+    local_spacings: np.ndarray | None = None,
+) -> tuple[CandidateSource, ...]:
     count = len(pool.positions)
     if (
         pool.positions.shape != (count, 3)
@@ -512,6 +515,14 @@ def candidate_sources_from_pool(pool: CandidatePool) -> tuple[CandidateSource, .
     ):
         raise DensityContractError(
             "invalid_input", "Candidate pool contains non-finite values"
+        )
+    if local_spacings is not None and (
+        local_spacings.shape != (count,)
+        or not np.isfinite(local_spacings).all()
+        or np.any(local_spacings <= 0.0)
+    ):
+        raise DensityContractError(
+            "invalid_input", "Candidate local spacings are invalid"
         )
     sources = []
     identities = set()
@@ -532,9 +543,14 @@ def candidate_sources_from_pool(pool: CandidatePool) -> tuple[CandidateSource, .
         if source_id in identities:
             continue
         identities.add(source_id)
-        distances = np.linalg.norm(pool.positions - pool.positions[index], axis=1)
-        positive = distances[distances > 1.0e-12]
-        spacing = float(positive.min()) if len(positive) else 1.0e-3
+        if local_spacings is None:
+            distances = np.linalg.norm(
+                pool.positions - pool.positions[index], axis=1
+            )
+            positive = distances[distances > 1.0e-12]
+            spacing = float(positive.min()) if len(positive) else 1.0e-3
+        else:
+            spacing = float(local_spacings[index])
         sources.append(
             CandidateSource(
                 source_id=source_id,

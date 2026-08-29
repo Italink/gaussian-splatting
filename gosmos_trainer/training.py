@@ -18,6 +18,7 @@ from .density import (
     GaussianMetadata,
     GaussianObservation,
     SignalSample,
+    candidate_sources_from_pool,
     load_density_policy,
     phase_from_supervision,
 )
@@ -94,6 +95,32 @@ def _asset_extent(dataset: GosmosDataset) -> float:
             "dataset_geometry_invalid", "Dataset surface extent is invalid"
         )
     return extent
+
+
+def _candidate_sources(dataset: GosmosDataset, torch: Any) -> tuple[Any, ...]:
+    if len(dataset.candidates.positions) == 1:
+        return candidate_sources_from_pool(
+            dataset.candidates, np.asarray([1.0e-3], dtype=np.float64)
+        )
+    try:
+        from simple_knn._C import distCUDA2
+
+        positions = torch.tensor(
+            np.array(dataset.candidates.positions, copy=True),
+            device="cuda",
+            dtype=torch.float32,
+        ).contiguous()
+        squared = distCUDA2(positions)
+        spacings = (
+            torch.sqrt(torch.clamp_min(squared, 1.0e-12)).detach().cpu().numpy()
+        )
+    except Exception as error:
+        raise TrainingError(
+            "candidate_spacing_failed",
+            f"Unable to compute scalable candidate spacing: {error}",
+            retryable=True,
+        ) from error
+    return candidate_sources_from_pool(dataset.candidates, spacings)
 
 
 def _build_render_cameras(
@@ -512,7 +539,9 @@ def execute_training(
     model = GaussianModel(3, optimizer_type="default")
     resume = document["resume"]["checkpoint"]
     if resume is None:
-        initial = density.initialize(dataset.candidates, budget, max_sh_degree=3)
+        initial = density.initialize(
+            _candidate_sources(dataset, torch), budget, max_sh_degree=3
+        )
         metadata = install_initial_snapshot(model, initial, cameras)
         model.training_setup(arguments)
         start_update = 0
