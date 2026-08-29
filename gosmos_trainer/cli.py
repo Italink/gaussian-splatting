@@ -1,0 +1,90 @@
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .contract import ContractError, validate_request
+from .events import EventWriter
+from .probe import build_capabilities
+
+
+def _repository_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _load_request(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8") as stream:
+            document = json.load(stream)
+    except (OSError, json.JSONDecodeError) as error:
+        raise ContractError("invalid_document", f"Unable to read Trainer request: {error}") from error
+    if not isinstance(document, dict):
+        raise ContractError("invalid_document", "Trainer request root must be an object")
+    return document
+
+
+def run_request(path: Path, writer: EventWriter | None = None) -> int:
+    event_writer = writer or EventWriter()
+    event_writer.emit("lifecycle", {"state": "validating"})
+    try:
+        capabilities = build_capabilities(_repository_root())
+        document = _load_request(path)
+        validate_request(document, capabilities)
+    except ContractError as error:
+        event_writer.emit(
+            "failure",
+            {"code": error.code, "message": str(error), "retryable": False},
+        )
+        event_writer.emit("terminal", {"status": "failed", "exit_code": 2})
+        return 2
+    except Exception as error:
+        event_writer.emit(
+            "failure",
+            {"code": "probe_failed", "message": str(error), "retryable": True},
+        )
+        event_writer.emit("terminal", {"status": "failed", "exit_code": 3})
+        return 3
+
+    event_writer.emit(
+        "failure",
+        {
+            "code": "trainer_not_implemented",
+            "message": "The contract entry point is ready, but exact-geometry training is not implemented",
+            "retryable": False,
+        },
+    )
+    event_writer.emit("terminal", {"status": "failed", "exit_code": 4})
+    return 4
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Gosmos Trainer Contract entry point")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("probe", help="Print side-effect-free Trainer capabilities")
+    run_parser = subparsers.add_parser("run", help="Run a versioned Trainer request")
+    run_parser.add_argument("--request", required=True, type=Path)
+    return parser
+
+
+def main(arguments: list[str] | None = None) -> int:
+    options = build_parser().parse_args(arguments)
+    if options.command == "probe":
+        try:
+            print(json.dumps(build_capabilities(_repository_root()), ensure_ascii=False, separators=(",", ":")))
+            return 0
+        except Exception as error:
+            print(json.dumps({"error": str(error)}, ensure_ascii=False, separators=(",", ":")))
+            return 3
+
+    writer = EventWriter()
+    try:
+        return run_request(options.request, writer)
+    except KeyboardInterrupt:
+        if not writer.terminal_written:
+            writer.emit("terminal", {"status": "cancelled", "exit_code": 130})
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

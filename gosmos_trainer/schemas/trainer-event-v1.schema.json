@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gosmos-trainer-event/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "sequence", "type", "timestamp_utc", "payload"],
+  "properties": {
+    "schema": {"const": "gosmos-trainer-event/v1"},
+    "sequence": {"type": "integer", "minimum": 1},
+    "type": {"enum": ["lifecycle", "progress", "metric", "density", "resource", "warning", "failure", "terminal"]},
+    "timestamp_utc": {"type": "string", "format": "date-time"},
+    "payload": {"type": "object"}
+  }
+}

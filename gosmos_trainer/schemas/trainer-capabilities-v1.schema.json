@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gosmos-trainer-capabilities/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "capability_sha256", "source", "environment", "contracts", "features", "license", "ready"],
+  "properties": {
+    "schema": {"const": "gosmos-trainer-capabilities/v1"},
+    "capability_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
+    "source": {
+      "type": "object",
+      "required": ["remote_url", "commit", "dirty", "nested_revisions"]
+    },
+    "environment": {
+      "type": "object",
+      "required": ["python_version", "python_executable", "torch_version", "cuda_version", "gpu_name", "imports_ok", "cuda_available", "smoke_ok"]
+    },
+    "contracts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "datasets", "supervision_profiles", "density_policies", "output_profiles", "checkpoints"],
+      "properties": {
+        "requests": {"type": "array", "items": {"type": "string"}},
+        "datasets": {"type": "array", "items": {"type": "string"}},
+        "supervision_profiles": {"type": "array", "items": {"type": "string"}},
+        "density_policies": {"type": "array", "items": {"type": "string"}},
+        "output_profiles": {"type": "array", "items": {"type": "string"}},
+        "checkpoints": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "features": {"type": "array", "items": {"type": "string"}},
+    "license": {
+      "type": "object",
+      "required": ["file", "sha256", "acknowledgement_required", "commercial_use_requires_explicit_permission"]
+    },
+    "ready": {"type": "boolean"}
+  }
+}
