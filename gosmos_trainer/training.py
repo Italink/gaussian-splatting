@@ -47,6 +47,15 @@ TRAINER_RESULT_SCHEMA = "gosmos-trainer-result/v1"
 TRAINING_CHECKPOINT_PAYLOAD = "gosmos-training-checkpoint-payload/v1"
 
 
+def _advance_sh_degree(model: Any, completed_update: int) -> bool:
+    if completed_update % 1000 != 0:
+        return False
+    if int(model.active_sh_degree) >= int(model.max_sh_degree):
+        return False
+    model.oneupSHdegree()
+    return True
+
+
 class TrainingError(RuntimeError):
     def __init__(self, code: str, message: str, *, retryable: bool = False):
         super().__init__(message)
@@ -1097,7 +1106,18 @@ def execute_training(
         validate_values = (
             camera_index not in validated_target_indices or validate_surface
         )
-        model.update_learning_rate(update + 1)
+        completed_update = update + 1
+        model.update_learning_rate(completed_update)
+        sh_degree_changed = _advance_sh_degree(model, completed_update)
+        if sh_degree_changed:
+            writer.emit(
+                "lifecycle",
+                {
+                    "state": "sh_degree_advanced",
+                    "completed": completed_update,
+                    "active_sh_degree": int(model.active_sh_degree),
+                },
+            )
         rendered = render(
             cameras[camera_index],
             model,
@@ -1205,6 +1225,7 @@ def execute_training(
                     "loss": final_loss,
                     "phase": result.phase.name,
                     "gaussians": len(metadata),
+                    "active_sh_degree": int(model.active_sh_degree),
                 },
             )
         if completed == total_updates or completed % max(1, total_updates // 10) == 0:
@@ -1253,6 +1274,7 @@ def execute_training(
         "fixed_updates": total_updates,
         "gaussian_count": gaussian_count,
         "peak_gaussian_count": peak_gaussians,
+        "active_sh_degree": int(model.active_sh_degree),
         "final_loss": final_loss,
         "resources": final_resources,
         "ply": str(ply_path),
