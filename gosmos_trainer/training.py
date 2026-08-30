@@ -539,6 +539,25 @@ def _density_evidence_update_indices(
     return tuple(evidence_updates)
 
 
+def _density_stage_timings(
+    *,
+    density_started: float,
+    aggregate_finished: float,
+    planning_started: float,
+    plan_finished: float,
+    apply_finished: float,
+    snapshot_seconds: float,
+    window_seconds: float,
+) -> dict[str, float]:
+    return {
+        "snapshot_seconds": snapshot_seconds,
+        "aggregate_seconds": aggregate_finished - density_started,
+        "window_seconds": window_seconds,
+        "plan_seconds": plan_finished - planning_started,
+        "apply_seconds": apply_finished - plan_finished,
+    }
+
+
 class _SurfaceDemandAccumulator:
     _TERM_CHANNELS = {
         TERM_RGB_L1: CHANNEL_RGB,
@@ -1431,6 +1450,7 @@ def execute_training(
             aggregated_evidence = evidence_accumulator.aggregate(metadata)
             aggregate_finished = time.perf_counter()
             if density.policy_id == DENSITY_POLICY:
+                planning_started = aggregate_finished
                 plan = density.plan_compact_growth(
                     metadata,
                     aggregated_evidence,
@@ -1457,6 +1477,7 @@ def execute_training(
                     snapshot, aggregated_evidence, surface_demands
                 )
                 window_finished = time.perf_counter()
+                planning_started = window_finished
                 plan = density.plan(
                     snapshot,
                     window,
@@ -1494,11 +1515,15 @@ def execute_training(
                     "ordinary_mutations": plan.diagnostics.ordinary_mutations,
                     "mandatory_mutations": plan.diagnostics.mandatory_mutations,
                     "saturation": plan.diagnostics.saturation,
-                    "snapshot_seconds": snapshot_seconds,
-                    "aggregate_seconds": aggregate_finished - density_started,
-                    "window_seconds": window_seconds,
-                    "plan_seconds": plan_finished - window_finished,
-                    "apply_seconds": apply_finished - plan_finished,
+                    **_density_stage_timings(
+                        density_started=density_started,
+                        aggregate_finished=aggregate_finished,
+                        planning_started=planning_started,
+                        plan_finished=plan_finished,
+                        apply_finished=apply_finished,
+                        snapshot_seconds=snapshot_seconds,
+                        window_seconds=window_seconds,
+                    ),
                 },
             )
             evidence_accumulator.clear()

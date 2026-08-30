@@ -85,6 +85,22 @@ def _evidence_result(visibility, contribution, footprint, pressure, value):
 
 @unittest.skipUnless(torch is not None, "PyTorch required")
 class TrainingHotPathTests(unittest.TestCase):
+    def test_compact_density_timing_starts_planning_after_aggregation(self):
+        timings = training_module._density_stage_timings(
+            density_started=1.0,
+            aggregate_finished=2.0,
+            planning_started=2.0,
+            plan_finished=3.5,
+            apply_finished=4.0,
+            snapshot_seconds=0.0,
+            window_seconds=0.0,
+        )
+
+        self.assertEqual(1.0, timings["aggregate_seconds"])
+        self.assertEqual(1.5, timings["plan_seconds"])
+        self.assertEqual(0.5, timings["apply_seconds"])
+        self.assertEqual(0.0, timings["window_seconds"])
+
     def test_density_evidence_covers_complete_joint_allocation_epochs(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
         updates = _density_evidence_update_indices(profile, 7000, 96)
