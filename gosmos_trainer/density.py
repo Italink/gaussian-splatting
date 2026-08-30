@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import struct
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import Any
@@ -152,6 +153,16 @@ class GaussianTrainable:
     opacity_logit: float
     scale: tuple[float, float, float]
     rotation_wxyz: tuple[float, float, float, float]
+
+
+_COMPACT_INHERITED_TRAINABLE = GaussianTrainable(
+    position=(0.0, 0.0, 0.0),
+    sh_dc=(0.0, 0.0, 0.0),
+    sh_rest=(0.0,) * 45,
+    opacity_logit=0.0,
+    scale=(1.0, 1.0, 1.0),
+    rotation_wxyz=(1.0, 0.0, 0.0, 0.0),
+)
 
 
 @dataclass(frozen=True)
@@ -368,6 +379,40 @@ class CompactMutationPlan:
     mutations: tuple[CompactSurfaceMutation, ...]
     diagnostics: MutationDiagnostics
     plan_sha256: str
+
+
+def _compact_mutation_document(
+    mutation: CompactSurfaceMutation,
+) -> dict[str, Any]:
+    outputs = []
+    for output in mutation.outputs:
+        trainable = output.state.trainable
+        document = {
+            "metadata": asdict(output.state.metadata),
+            "inherit_appearance_from": output.inherit_appearance_from,
+            "inherit_geometry_from": output.inherit_geometry_from,
+            "geometry_scale_divisor": output.geometry_scale_divisor,
+            "geometry_tangent_offset_ratio": output.geometry_tangent_offset_ratio,
+        }
+        if output.inherit_appearance_from is None:
+            document["appearance"] = {
+                "sh_dc": trainable.sh_dc,
+                "sh_rest": trainable.sh_rest,
+                "opacity_logit": trainable.opacity_logit,
+            }
+        if output.inherit_geometry_from is None:
+            document["geometry"] = {
+                "position": trainable.position,
+                "scale": trainable.scale,
+                "rotation_wxyz": trainable.rotation_wxyz,
+            }
+        outputs.append(document)
+    return {
+        "kind": mutation.kind,
+        "reason": mutation.reason,
+        "parent_id": mutation.parent_id,
+        "outputs": outputs,
+    }
 
 
 @dataclass(frozen=True)
@@ -739,7 +784,7 @@ def _compact_density_input_fingerprint(
 ) -> str:
     digest = hashlib.sha256()
     for value in (
-        "gosmos-compact-density-input/v1",
+        "gosmos-compact-density-input/v2",
         policy_fingerprint,
         environment_fingerprint,
         str(cycle),
@@ -751,16 +796,22 @@ def _compact_density_input_fingerprint(
     ):
         digest.update(value.encode("utf-8"))
         digest.update(b"\0")
+    metadata_bytes = bytearray()
     for item in metadata:
-        for value in (
-            item.stable_id,
-            item.anchor.source_id,
-            str(item.anchor.material_index),
-            format(item.priority, ".17g"),
-            *(format(component, ".17g") for component in item.anchor.position),
-        ):
-            digest.update(value.encode("utf-8"))
-            digest.update(b"\0")
+        metadata_bytes.extend(item.stable_id.encode("utf-8"))
+        metadata_bytes.append(0)
+        metadata_bytes.extend(item.anchor.source_id.encode("utf-8"))
+        metadata_bytes.append(0)
+        metadata_bytes.extend(
+            struct.pack(
+                "<qddddddd",
+                item.anchor.material_index,
+                item.priority,
+                *item.anchor.position,
+                *item.anchor.normal,
+            )
+        )
+    digest.update(metadata_bytes)
     digest.update(str(aggregated.view_count).encode("utf-8"))
     digest.update(b"\0")
     for stratum in aggregated.strata:
@@ -1186,14 +1237,12 @@ class SourceAwareDensityPolicy:
                 kind = SPLIT if split else CLONE
                 output_count = 2 if split else 1
                 states = tuple(
-                    self._new_gaussian(
+                    self._new_compact_inherited_gaussian(
                         source,
                         cycle + 1,
                         kind,
                         (parent.stable_id,),
-                        inherited=None,
-                        inherited_priority=parent.priority,
-                        max_sh_degree=3,
+                        parent.priority,
                         ordinal=ordinal,
                     )
                     for ordinal in range(output_count)
@@ -1269,7 +1318,7 @@ class SourceAwareDensityPolicy:
             "active_before": len(metadata),
             "active_after": active_after,
             "peak_during_apply": peak,
-            "mutations": [asdict(item) for item in mutations],
+            "mutations": [_compact_mutation_document(item) for item in mutations],
             "diagnostics": asdict(diagnostics),
         }
         return CompactMutationPlan(
@@ -1712,6 +1761,42 @@ class SourceAwareDensityPolicy:
                 ),
                 inherited=inherited,
             ),
+            metadata=GaussianMetadata(
+                stable_id=stable_id,
+                lineage=lineage,
+                anchor=SurfaceAnchor(
+                    source_id=source.source_id,
+                    position=source.position,
+                    normal=source.normal,
+                    material_index=source.material_index,
+                ),
+                priority=priority,
+                born_cycle=cycle,
+                cooldown_until_cycle=cycle + self._definition.cooldown_cycles,
+                grace_until_cycle=cycle + self._definition.grace_cycles,
+            ),
+        )
+
+    def _new_compact_inherited_gaussian(
+        self,
+        source: CandidateSource,
+        cycle: int,
+        kind: str,
+        lineage: tuple[str, ...],
+        priority: float,
+        *,
+        ordinal: int,
+    ) -> GaussianState:
+        stable_id = _stable_id(
+            self.policy_id,
+            cycle,
+            kind,
+            lineage,
+            source.source_id,
+            ordinal,
+        )
+        return GaussianState(
+            trainable=_COMPACT_INHERITED_TRAINABLE,
             metadata=GaussianMetadata(
                 stable_id=stable_id,
                 lineage=lineage,

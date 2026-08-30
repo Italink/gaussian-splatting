@@ -603,6 +603,12 @@ class _SurfaceDemandAccumulator:
         CHANNEL_NORMAL,
         CHANNEL_RGB,
     )
+    _SAMPLING_CHANNEL_ORDER = (
+        CHANNEL_RGB,
+        CHANNEL_COVERAGE,
+        CHANNEL_DEPTH,
+        CHANNEL_NORMAL,
+    )
 
     def __init__(
         self,
@@ -643,6 +649,42 @@ class _SurfaceDemandAccumulator:
             f"{bins[0]}:{bins[1]}:{bins[2]}"
         )
 
+    def _top_indices(
+        self,
+        score_plane: Any,
+        valid_plane: Any,
+        limit: int,
+    ) -> list[int]:
+        if limit <= 0:
+            return []
+        if self._nms_radius > 0:
+            radius = self._nms_radius
+            pooled = self._torch.nn.functional.max_pool2d(
+                score_plane[None, None],
+                kernel_size=2 * radius + 1,
+                stride=1,
+                padding=radius,
+            )[0, 0]
+            eligible = score_plane >= pooled
+        else:
+            eligible = self._torch.ones_like(valid_plane)
+        eligible &= valid_plane & (score_plane >= self._score_threshold)
+        eligible_count = int(eligible.sum().item())
+        if eligible_count == 0:
+            return []
+        flat_score = self._torch.where(
+            eligible,
+            score_plane,
+            self._torch.full_like(score_plane, -self._torch.inf),
+        ).reshape(-1)
+        count = min(limit, eligible_count)
+        return (
+            self._torch.topk(flat_score, count, sorted=True)
+            .indices.detach()
+            .cpu()
+            .tolist()
+        )
+
     def add(
         self,
         target: TargetMoments,
@@ -668,36 +710,47 @@ class _SurfaceDemandAccumulator:
             )
         score_plane = score[0]
         foreground_plane = foreground[0]
-        if self._nms_radius > 0:
-            radius = self._nms_radius
-            pooled = self._torch.nn.functional.max_pool2d(
-                score_plane[None, None],
-                kernel_size=2 * radius + 1,
-                stride=1,
-                padding=radius,
-            )[0, 0]
-            eligible = score_plane >= pooled
-        else:
-            eligible = self._torch.ones_like(foreground_plane)
-        eligible &= foreground_plane & (score_plane >= self._score_threshold)
-        eligible_count = int(eligible.sum().item())
-        if eligible_count == 0:
-            return
-        flat_score = self._torch.where(
-            eligible,
+        sampling_channels = [
+            channels[name]
+            for name in self._SAMPLING_CHANNEL_ORDER
+            if name in channels
+        ]
+        quota, remainder = divmod(self._max_per_view, len(sampling_channels))
+        selected_indices: set[int] = set()
+        for channel_index, channel in enumerate(sampling_channels):
+            channel_limit = quota + int(channel_index < remainder)
+            channel_valid = channel.valid[0] & foreground_plane
+            channel_score = self._torch.where(
+                channel_valid,
+                channel.values[0],
+                self._torch.zeros_like(score_plane),
+            )
+            selected_indices.update(
+                self._top_indices(channel_score, channel_valid, channel_limit)
+            )
+        for flat_index in self._top_indices(
             score_plane,
-            self._torch.full_like(score_plane, -self._torch.inf),
-        ).reshape(-1)
-        count = min(self._max_per_view, eligible_count)
-        selected_score, selected_index = self._torch.topk(
-            flat_score, count, sorted=True
+            foreground_plane,
+            self._max_per_view,
+        ):
+            selected_indices.add(flat_index)
+            if len(selected_indices) >= self._max_per_view:
+                break
+        if not selected_indices:
+            return
+        selected_index = self._torch.tensor(
+            sorted(selected_indices),
+            device=score_plane.device,
+            dtype=self._torch.int64,
         )
-        selected_score_values = selected_score.detach().cpu().tolist()
-        selected_indices = selected_index.detach().cpu().tolist()
+        selected_score_values = score_plane.reshape(-1).index_select(
+            0, selected_index
+        ).detach().cpu().tolist()
+        selected_index_values = selected_index.detach().cpu().tolist()
         width = int(score_plane.shape[1])
 
         for residual_score, flat_index in sorted(
-            zip(selected_score_values, selected_indices),
+            zip(selected_score_values, selected_index_values),
             key=lambda item: (-item[0], item[1]),
         ):
             pixel_y, pixel_x = divmod(int(flat_index), width)

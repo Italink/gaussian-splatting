@@ -196,6 +196,74 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual(3, second[0].source.material_index)
         self.assertAlmostEqual(0.2, second[0].channel("rgb").value)
 
+    def test_surface_demand_reserves_capacity_for_rgb_detail(self):
+        accumulator = training_module._SurfaceDemandAccumulator(
+            torch,
+            max_per_view=2,
+            nms_radius=0,
+            barycentric_bins=256,
+            minimum_views=1,
+        )
+        coverage = torch.ones((1, 1, 4), dtype=torch.float32)
+        color = torch.zeros((3, 1, 4), dtype=torch.float32)
+        color[:, 0, 3] = torch.tensor([0.2, 0.4, 0.6])
+        inverse_depth = torch.full((1, 1, 4), 0.5, dtype=torch.float32)
+        target = SimpleNamespace(
+            color=color,
+            coverage=coverage,
+            inverse_depth=inverse_depth,
+        )
+        coverage_residual = torch.tensor(
+            [[[0.9, 0.8, 0.7, 0.0]]], dtype=torch.float32
+        )
+        rgb_residual = torch.tensor(
+            [[[0.0, 0.0, 0.0, 0.2]]], dtype=torch.float32
+        )
+        evidence = SimpleNamespace(
+            pixel_channels=(
+                SimpleNamespace(
+                    name="coverage",
+                    values=coverage_residual,
+                    valid=coverage > 0.0,
+                ),
+                SimpleNamespace(
+                    name="rgb_l1",
+                    values=rgb_residual,
+                    valid=coverage > 0.0,
+                ),
+            )
+        )
+        camera = SimpleNamespace(
+            fx=2.0,
+            fy=2.0,
+            cx=2.0,
+            cy=0.5,
+            rotation_rows=np.eye(3, dtype=np.float64),
+            translation=np.zeros(3, dtype=np.float64),
+        )
+
+        class _SurfaceQuery:
+            @staticmethod
+            def nearest(point):
+                triangle_index = int(round(float(point[0]) * 100.0))
+                return SimpleNamespace(
+                    closest_point=np.asarray(point, dtype=np.float64),
+                    reference_normal=np.array([0.0, 0.0, 1.0]),
+                    triangle_index=triangle_index,
+                    barycentric=np.array([0.25, 0.25, 0.5]),
+                    material_index=0,
+                )
+
+        accumulator.add(target, evidence, camera, _SurfaceQuery(), 0)
+        demands = accumulator.finish_cycle()
+
+        self.assertEqual(2, len(demands))
+        rgb_demands = [
+            demand for demand in demands if demand.channel("rgb").value >= 0.2
+        ]
+        self.assertEqual(1, len(rgb_demands))
+        self.assertEqual((1.5, 0.0, 2.0), rgb_demands[0].source.position)
+
     def test_target_cache_decodes_each_training_view_once(self):
         dataset = _Dataset()
         cache = _TrainingTargetCache(
