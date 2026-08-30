@@ -273,6 +273,12 @@ def apply_compact_plan_to_gaussian_model(
         or any(
             not math.isfinite(output.geometry_scale_divisor)
             or output.geometry_scale_divisor < 1.0
+            or not math.isfinite(output.geometry_tangent_offset_ratio)
+            or abs(output.geometry_tangent_offset_ratio) > 1.0
+            or (
+                output.geometry_tangent_offset_ratio != 0.0
+                and output.inherit_geometry_from is None
+            )
             for output in outputs
         )
     ):
@@ -332,13 +338,49 @@ def apply_compact_plan_to_gaussian_model(
                     raise DensityContractError(
                         "plan_invalid", "Compact inheritance parent is missing"
                     )
-                inherited = old_parameter.detach()[inherited_index : inherited_index + 1]
-                if name == "scaling" and output.geometry_scale_divisor != 1.0:
-                    inherited = inherited - math.log(output.geometry_scale_divisor)
-                new_rows.append(inherited)
+                new_rows.append(
+                    old_parameter.detach()[inherited_index : inherited_index + 1]
+                )
             else:
                 new_rows.append(_parameter_row(name, output.state, old_parameter))
-        values = torch.cat((retained, *new_rows), dim=0)
+        new_values = torch.cat(new_rows, dim=0)
+        if name == "scaling":
+            divisors = torch.tensor(
+                [output.geometry_scale_divisor for output in outputs],
+                device=device,
+                dtype=new_values.dtype,
+            ).log_()
+            new_values = new_values - divisors[:, None]
+        elif name == "xyz":
+            parent_indices = torch.tensor(
+                [
+                    old_index.get(output.inherit_geometry_from, 0)
+                    for output in outputs
+                ],
+                device=device,
+                dtype=torch.int64,
+            )
+            ratios = torch.tensor(
+                [output.geometry_tangent_offset_ratio for output in outputs],
+                device=device,
+                dtype=new_values.dtype,
+            )
+            parent_scaling = model._scaling.detach().index_select(
+                0, parent_indices
+            )
+            parent_rotation = model._rotation.detach().index_select(
+                0, parent_indices
+            )
+            tangent_axis = torch.argmax(parent_scaling[:, :2], dim=1, keepdim=True)
+            selected_scale = parent_scaling[:, :2].exp().gather(
+                1, tangent_axis
+            )
+            local_offset = torch.zeros_like(new_values)
+            local_offset.scatter_(1, tangent_axis, selected_scale * ratios[:, None])
+            new_values = new_values + _rotate_vectors_wxyz(
+                local_offset, parent_rotation
+            )
+        values = torch.cat((retained, new_values), dim=0)
         candidate = nn.Parameter(values.contiguous().requires_grad_(True))
         candidates[name] = candidate
         candidate_states[name] = _migrate_optimizer_state(
@@ -387,6 +429,17 @@ def apply_compact_plan_to_gaussian_model(
             setattr(model, name, value)
         raise
     return final_metadata
+
+
+def _rotate_vectors_wxyz(vectors: Tensor, quaternions: Tensor) -> Tensor:
+    normalized = torch.nn.functional.normalize(quaternions, dim=1)
+    real = normalized[:, :1]
+    imaginary = normalized[:, 1:]
+    return vectors + 2.0 * torch.cross(
+        imaginary,
+        torch.cross(imaginary, vectors, dim=1) + real * vectors,
+        dim=1,
+    )
 
 
 def _all_parameter_rows(

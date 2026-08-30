@@ -84,7 +84,7 @@ _DRAFT_DEFINITION = DensityPolicyDefinition(
     lifecycle="draft",
     minimum_views=3,
     minimum_strata=2,
-    demand_persistence_cycles=2,
+    demand_persistence_cycles=1,
     free_space_persistence_cycles=2,
     hard_shell_persistence_cycles=2,
     low_utility_persistence_cycles=3,
@@ -341,6 +341,7 @@ class CompactMutationOutput:
     inherit_appearance_from: str | None
     inherit_geometry_from: str | None = None
     geometry_scale_divisor: float = 1.0
+    geometry_tangent_offset_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1179,29 +1180,49 @@ class SourceAwareDensityPolicy:
                     valid=True,
                     local_spacing_meters=1.0e-6,
                 )
-                state = self._new_gaussian(
-                    source,
-                    cycle + 1,
-                    CLONE,
-                    (parent.stable_id,),
-                    inherited=None,
-                    inherited_priority=parent.priority,
-                    max_sh_degree=3,
+                split = compact.projected_footprint[parent_index] >= float(
+                    self._definition.split_footprint_threshold
                 )
+                kind = SPLIT if split else CLONE
+                output_count = 2 if split else 1
+                states = tuple(
+                    self._new_gaussian(
+                        source,
+                        cycle + 1,
+                        kind,
+                        (parent.stable_id,),
+                        inherited=None,
+                        inherited_priority=parent.priority,
+                        max_sh_degree=3,
+                        ordinal=ordinal,
+                    )
+                    for ordinal in range(output_count)
+                )
+                if split:
+                    offsets = (-0.5, 0.5)
+                    reason = "screen_gradient:surface_anchored_split"
+                    excluded_parent_ids.add(parent.stable_id)
+                else:
+                    offsets = (0.0,)
+                    reason = "screen_gradient:surface_anchored_clone"
                 mutations.append(
                     CompactSurfaceMutation(
-                        kind=CLONE,
-                        reason="screen_gradient:surface_anchored_refinement",
+                        kind=kind,
+                        reason=reason,
                         parent_id=parent.stable_id,
-                        outputs=(
+                        outputs=tuple(
                             CompactMutationOutput(
                                 state=state,
                                 inherit_appearance_from=parent.stable_id,
                                 inherit_geometry_from=parent.stable_id,
-                                geometry_scale_divisor=float(
-                                    LEGACY_SPLIT_SCALE_DIVISOR
+                                geometry_scale_divisor=(
+                                    float(LEGACY_SPLIT_SCALE_DIVISOR)
+                                    if split
+                                    else 1.0
                                 ),
-                            ),
+                                geometry_tangent_offset_ratio=offset,
+                            )
+                            for state, offset in zip(states, offsets)
                         ),
                     )
                 )

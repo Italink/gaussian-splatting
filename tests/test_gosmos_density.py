@@ -372,7 +372,7 @@ class DensityPolicyTests(unittest.TestCase):
         self.assertFalse(hasattr(first, "final_gaussians"))
         self.assertEqual(first, second)
 
-    def test_compact_growth_uses_surface_anchored_gradient_refinement(self):
+    def test_compact_growth_clones_small_gradient_footprints(self):
         parent = self.snapshot.gaussians[0]
         overrides = {
             item.metadata.stable_id: {
@@ -399,12 +399,53 @@ class DensityPolicyTests(unittest.TestCase):
         self.assertEqual(1, len(plan.mutations))
         mutation = plan.mutations[0]
         self.assertEqual(CLONE, mutation.kind)
-        self.assertEqual("screen_gradient:surface_anchored_refinement", mutation.reason)
+        self.assertEqual("screen_gradient:surface_anchored_clone", mutation.reason)
         self.assertEqual(parent.metadata.stable_id, mutation.parent_id)
         output = mutation.outputs[0]
         self.assertEqual(parent.metadata.stable_id, output.inherit_geometry_from)
-        self.assertEqual(1.6, output.geometry_scale_divisor)
+        self.assertEqual(1.0, output.geometry_scale_divisor)
+        self.assertEqual(0.0, output.geometry_tangent_offset_ratio)
         self.assertEqual(parent.metadata.anchor, output.state.metadata.anchor)
+
+    def test_compact_growth_splits_large_gradient_footprints(self):
+        parent = self.snapshot.gaussians[0]
+        overrides = {
+            item.metadata.stable_id: {
+                CHANNEL_PRESSURE: (
+                    0.001 if item.metadata.stable_id == parent.metadata.stable_id else 0.0
+                ),
+                "footprint": 32.0,
+            }
+            for item in self.snapshot.gaussians
+        }
+        aggregated = self.policy.aggregate_evidence(
+            self.snapshot, _window(self.policy, self.snapshot, overrides)
+        )
+
+        plan = self.policy.plan_compact_growth(
+            tuple(item.metadata for item in self.snapshot.gaussians),
+            aggregated,
+            (),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+
+        self.assertEqual(4, plan.active_after)
+        self.assertEqual(1, len(plan.mutations))
+        mutation = plan.mutations[0]
+        self.assertEqual(SPLIT, mutation.kind)
+        self.assertEqual("screen_gradient:surface_anchored_split", mutation.reason)
+        self.assertEqual(parent.metadata.stable_id, mutation.parent_id)
+        self.assertEqual(2, len(mutation.outputs))
+        self.assertEqual(
+            [-0.5, 0.5],
+            [output.geometry_tangent_offset_ratio for output in mutation.outputs],
+        )
+        for output in mutation.outputs:
+            self.assertEqual(parent.metadata.stable_id, output.inherit_geometry_from)
+            self.assertEqual(1.6, output.geometry_scale_divisor)
+            self.assertEqual(parent.metadata.anchor, output.state.metadata.anchor)
 
     def test_compact_growth_ignores_subthreshold_gradient_pressure(self):
         overrides = {

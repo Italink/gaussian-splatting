@@ -608,10 +608,10 @@ class _SurfaceDemandAccumulator:
         self,
         torch: Any,
         *,
-        max_per_view: int = 64,
+        max_per_view: int = 256,
         nms_radius: int = 4,
         barycentric_bins: int = 256,
-        minimum_views: int = 2,
+        minimum_views: int = 1,
         score_threshold: float = 0.05,
     ):
         if (
@@ -1507,7 +1507,7 @@ def execute_training(
             actionable_demands = tuple(
                 demand
                 for demand in surface_demands
-                if demand.persistence_cycles >= 2
+                if demand.persistence_cycles >= 1
                 and any(
                     sample.support_count > 0
                     and sample.value >= 0.05
@@ -1568,6 +1568,12 @@ def execute_training(
                 )
                 snapshot_seconds = snapshot_finished - aggregate_finished
                 window_seconds = window_finished - snapshot_finished
+            if (
+                plan.active_after != plan.active_before
+                or plan.diagnostics.ordinary_mutations > 0
+                or plan.diagnostics.mandatory_mutations > 0
+            ):
+                torch.cuda.empty_cache()
             apply_finished = time.perf_counter()
             if plan.active_after != plan.active_before:
                 surface_cache.invalidate()
@@ -1589,6 +1595,7 @@ def execute_training(
                     "ordinary_mutations": plan.diagnostics.ordinary_mutations,
                     "mandatory_mutations": plan.diagnostics.mandatory_mutations,
                     "saturation": plan.diagnostics.saturation,
+                    "reason_counts": dict(plan.diagnostics.reason_counts),
                     **_density_stage_timings(
                         density_started=density_started,
                         aggregate_finished=aggregate_finished,
