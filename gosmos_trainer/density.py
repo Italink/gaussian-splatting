@@ -258,6 +258,13 @@ class AggregatedGaussianEvidence:
 
 
 @dataclass(frozen=True)
+class PreparedDensityEvidenceWindow:
+    fingerprint: str
+    aggregated: tuple[AggregatedGaussianEvidence, ...]
+    surface_demands: tuple[SurfaceDemand, ...]
+
+
+@dataclass(frozen=True)
 class MutationOperation:
     kind: str
     reason: str
@@ -679,8 +686,11 @@ class SourceAwareDensityPolicy:
     def aggregate_evidence(
         self,
         snapshot: GaussianSnapshot,
-        window: DensityEvidenceWindow,
+        window: DensityEvidenceWindow | PreparedDensityEvidenceWindow,
     ) -> tuple[AggregatedGaussianEvidence, ...]:
+        if isinstance(window, PreparedDensityEvidenceWindow):
+            _validate_prepared_evidence(snapshot, window.aggregated)
+            return window.aggregated
         known = snapshot.by_id()
         groups: dict[str, list[GaussianObservation]] = {
             stable_id: [] for stable_id in known
@@ -747,13 +757,16 @@ class SourceAwareDensityPolicy:
     def plan(
         self,
         snapshot: GaussianSnapshot,
-        window: DensityEvidenceWindow,
+        window: DensityEvidenceWindow | PreparedDensityEvidenceWindow,
         phase: DensityPhase,
         budget: BudgetEnvelope,
         environment_fingerprint: str = "0" * 64,
+        *,
+        trusted_inputs: bool = False,
     ) -> MutationPlan:
         _validate_budget(budget)
-        _validate_snapshot(snapshot)
+        if not trusted_inputs:
+            _validate_snapshot(snapshot)
         _validate_fingerprint(environment_fingerprint, "environment_fingerprint")
         if len(snapshot.gaussians) > budget.peak:
             raise DensityContractError(
@@ -777,7 +790,11 @@ class SourceAwareDensityPolicy:
             raise DensityContractError(
                 "phase_invalid", "Density phase permissions do not match the profile"
             )
-        if window.fingerprint != self._evidence_fingerprint(snapshot, window):
+        if isinstance(window, PreparedDensityEvidenceWindow):
+            if not trusted_inputs:
+                _validate_prepared_evidence(snapshot, window.aggregated)
+            _validate_fingerprint(window.fingerprint, "evidence_fingerprint")
+        elif window.fingerprint != self._evidence_fingerprint(snapshot, window):
             raise DensityContractError(
                 "evidence_fingerprint_mismatch", "Density Evidence fingerprint mismatch"
             )
@@ -785,12 +802,15 @@ class SourceAwareDensityPolicy:
             item.stable_id: item for item in self.aggregate_evidence(snapshot, window)
         }
         snapshot_by_id = snapshot.by_id()
+        snapshot_sha256 = _sha256(
+            [asdict(item) for item in snapshot.gaussians]
+        )
         input_fingerprint = _sha256(
             {
                 "schema": "gosmos-density-input/v1",
                 "policy_fingerprint": self.fingerprint,
                 "environment_fingerprint": environment_fingerprint,
-                "snapshot": [asdict(item) for item in snapshot.gaussians],
+                "snapshot_sha256": snapshot_sha256,
                 "evidence_fingerprint": window.fingerprint,
                 "phase": asdict(phase),
                 "budget": asdict(budget),
@@ -968,23 +988,6 @@ class SourceAwareDensityPolicy:
         final_gaussians = tuple(
             sorted(mutable.values(), key=lambda item: item.metadata.stable_id)
         )
-        final_ids = {item.metadata.stable_id for item in final_gaussians}
-        operated_sources = {
-            stable_id for operation in operations for stable_id in operation.source_ids
-        }
-        operated_outputs = {
-            stable_id for operation in operations for stable_id in operation.output_ids
-        }
-        for stable_id in sorted(final_ids - operated_outputs - operated_sources):
-            operations.append(
-                MutationOperation(
-                    kind=KEEP,
-                    reason="retained",
-                    source_ids=(stable_id,),
-                    output_ids=(stable_id,),
-                    tier=5,
-                )
-            )
         operations.sort(
             key=lambda operation: (
                 operation.tier,
@@ -1026,7 +1029,11 @@ class SourceAwareDensityPolicy:
             "active_after": len(final_gaussians),
             "peak_during_apply": peak,
             "operations": [asdict(item) for item in operations],
-            "final_gaussians": [asdict(item) for item in final_gaussians],
+            "final_gaussians_sha256": (
+                snapshot_sha256
+                if final_gaussians == snapshot.gaussians
+                else _sha256([asdict(item) for item in final_gaussians])
+            ),
             "diagnostics": asdict(diagnostics),
         }
         return MutationPlan(
@@ -1059,6 +1066,30 @@ class SourceAwareDensityPolicy:
             observations=observations,
             surface_demands=demands,
         )
+
+    def prepared_evidence_window(
+        self,
+        snapshot: GaussianSnapshot,
+        aggregated: tuple[AggregatedGaussianEvidence, ...],
+        demands: tuple[SurfaceDemand, ...],
+    ) -> PreparedDensityEvidenceWindow:
+        ordered = tuple(sorted(aggregated, key=lambda item: item.stable_id))
+        _validate_prepared_evidence(snapshot, ordered)
+        fingerprint = _sha256(
+            {
+                "schema": "gosmos-prepared-density-evidence-window/v1",
+                "cycle": snapshot.cycle,
+                "stable_ids": sorted(snapshot.by_id()),
+                "aggregated": [asdict(item) for item in ordered],
+                "surface_demands": [
+                    asdict(item)
+                    for item in sorted(
+                        demands, key=lambda item: item.source.source_id
+                    )
+                ],
+            }
+        )
+        return PreparedDensityEvidenceWindow(fingerprint, ordered, demands)
 
     def _evidence_fingerprint(
         self, snapshot: GaussianSnapshot, window: DensityEvidenceWindow
@@ -1219,13 +1250,16 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
     def plan(
         self,
         snapshot: GaussianSnapshot,
-        window: DensityEvidenceWindow,
+        window: DensityEvidenceWindow | PreparedDensityEvidenceWindow,
         phase: DensityPhase,
         budget: BudgetEnvelope,
         environment_fingerprint: str = "0" * 64,
+        *,
+        trusted_inputs: bool = False,
     ) -> MutationPlan:
         _validate_budget(budget)
-        _validate_snapshot(snapshot)
+        if not trusted_inputs:
+            _validate_snapshot(snapshot)
         _validate_fingerprint(environment_fingerprint, "environment_fingerprint")
         expected_phase_flags = {
             GEOMETRY_BOOTSTRAP: (False, False),
@@ -1240,7 +1274,11 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
             raise DensityContractError(
                 "phase_invalid", "Density phase permissions do not match the profile"
             )
-        if window.fingerprint != self._evidence_fingerprint(snapshot, window):
+        if isinstance(window, PreparedDensityEvidenceWindow):
+            if not trusted_inputs:
+                _validate_prepared_evidence(snapshot, window.aggregated)
+            _validate_fingerprint(window.fingerprint, "evidence_fingerprint")
+        elif window.fingerprint != self._evidence_fingerprint(snapshot, window):
             raise DensityContractError(
                 "evidence_fingerprint_mismatch", "Density Evidence fingerprint mismatch"
             )
@@ -1252,12 +1290,15 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
         aggregated = {
             item.stable_id: item for item in self.aggregate_evidence(snapshot, window)
         }
+        snapshot_sha256 = _sha256(
+            [asdict(item) for item in snapshot.gaussians]
+        )
         input_fingerprint = _sha256(
             {
                 "schema": "gosmos-density-input/v1",
                 "policy_fingerprint": self.fingerprint,
                 "environment_fingerprint": environment_fingerprint,
-                "snapshot": [asdict(item) for item in snapshot.gaussians],
+                "snapshot_sha256": snapshot_sha256,
                 "evidence_fingerprint": window.fingerprint,
                 "phase": asdict(phase),
                 "budget": asdict(budget),
@@ -1364,20 +1405,6 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
         final_gaussians = tuple(
             sorted(mutable.values(), key=lambda item: item.metadata.stable_id)
         )
-        final_ids = {item.metadata.stable_id for item in final_gaussians}
-        output_ids = {
-            stable_id for operation in operations for stable_id in operation.output_ids
-        }
-        for stable_id in sorted(final_ids - output_ids - mutated_parents):
-            operations.append(
-                MutationOperation(
-                    kind=KEEP,
-                    reason="retained",
-                    source_ids=(stable_id,),
-                    output_ids=(stable_id,),
-                    tier=5,
-                )
-            )
         operations.sort(
             key=lambda operation: (
                 operation.tier,
@@ -1428,7 +1455,11 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
             "active_after": len(final_gaussians),
             "peak_during_apply": peak,
             "operations": [asdict(item) for item in operations],
-            "final_gaussians": [asdict(item) for item in final_gaussians],
+            "final_gaussians_sha256": (
+                snapshot_sha256
+                if final_gaussians == snapshot.gaussians
+                else _sha256([asdict(item) for item in final_gaussians])
+            ),
             "diagnostics": asdict(diagnostics),
         }
         return MutationPlan(
@@ -1688,6 +1719,69 @@ def _validate_observation(observation: GaussianObservation) -> None:
             raise DensityContractError("evidence_invalid", "Evidence sample is invalid")
 
 
+def _validate_prepared_evidence(
+    snapshot: GaussianSnapshot,
+    aggregated: tuple[AggregatedGaussianEvidence, ...],
+) -> None:
+    expected = set(snapshot.by_id())
+    stable_ids = [item.stable_id for item in aggregated]
+    if len(stable_ids) != len(set(stable_ids)) or set(stable_ids) != expected:
+        raise DensityContractError(
+            "evidence_invalid",
+            "Prepared evidence must contain every Gaussian exactly once",
+        )
+    for item in aggregated:
+        if (
+            isinstance(item.view_count, bool)
+            or not isinstance(item.view_count, int)
+            or item.view_count < 0
+            or len(item.strata) != len(set(item.strata))
+            or any(not value for value in item.strata)
+            or not math.isfinite(item.contribution)
+            or item.contribution < 0.0
+            or not math.isfinite(item.projected_footprint)
+            or item.projected_footprint < 0.0
+            or not all(
+                isinstance(value, bool)
+                for value in (
+                    item.hard_shell_eligible,
+                    item.invalid,
+                    item.redundant,
+                )
+            )
+        ):
+            raise DensityContractError(
+                "evidence_invalid", "Prepared Gaussian evidence is invalid"
+            )
+        for value in (
+            item.free_space_cycles,
+            item.hard_shell_cycles,
+            item.low_utility_cycles,
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise DensityContractError(
+                    "evidence_invalid", "Prepared evidence cycles are invalid"
+                )
+        channel_names = [name for name, _ in item.channels]
+        if len(channel_names) != len(set(channel_names)) or set(
+            channel_names
+        ) != set(CHANNELS):
+            raise DensityContractError(
+                "evidence_invalid", "Prepared evidence channels are invalid"
+            )
+        for _, sample in item.channels:
+            if (
+                not math.isfinite(sample.value)
+                or sample.value < 0.0
+                or isinstance(sample.support_count, bool)
+                or not isinstance(sample.support_count, int)
+                or sample.support_count < 0
+            ):
+                raise DensityContractError(
+                    "evidence_invalid", "Prepared evidence sample is invalid"
+                )
+
+
 def _validate_demand(demand: SurfaceDemand) -> None:
     _validate_source(demand.source)
     if (
@@ -1849,6 +1943,8 @@ def validate_mutation_plan(
     _validate_fingerprint(plan.environment_fingerprint, "environment_fingerprint")
     document = plan.to_document()
     provided_hash = document.pop("plan_sha256")
+    final_gaussians = document.pop("final_gaussians")
+    document["final_gaussians_sha256"] = _sha256(final_gaussians)
     if provided_hash != _sha256(document):
         raise DensityContractError("plan_tampered", "Mutation Plan hash mismatch")
     old_ids = set(current_ids)

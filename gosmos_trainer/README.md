@@ -60,7 +60,18 @@ nearest = dataset.surface_query.nearest(points_training_meters[0])
 
 ## Resource Collector
 
-`process_resource_collector_v1` 在 structured `resource` events 与 final Trainer result 中报告 trainer wall time、当前/peak process RAM、当前/peak CUDA allocated/reserved bytes、设备总量与设备全局 used bytes。Acceptance 的 process VRAM gate 使用 process-level CUDA peak，不能用整张 GPU 的全局 used bytes 替代；collector 失败会产生 `resource_collection_failed`，不会缺字段降级继续。
+`process_resource_collector_v2` 在 structured `resource` events 与 final Trainer result 中显式区分以下口径：
+
+- PyTorch process allocator 的 current/peak allocated 与 reserved bytes。
+- CUDA device-global snapshot 的 baseline、sampled peak 与 delta；这些字段不表示 process attribution。
+- NVML process memory；WDDM 或 runtime 无法提供时写入 `null`，并通过 `process_gpu_memory_source` 给出原因，不进行 silent fallback。
+- 当前/peak process RAM 与 trainer wall time。
+
+Collector 失败会产生 `resource_collection_failed`，不会缺字段降级继续。
+
+## Bounded Training Hot Path
+
+`bounded_training_hot_path_v1` 将 decoded Target 按显存预算放入 GPU cache，超限时使用 pinned CPU cache；Surface anchors 只在 Density mutation 后重建。普通 update 不构造 Python `GaussianObservation`，仅在每个 Density cycle 的最后一个 train-view window 保存 GPU evidence，并通过 `prepared_density_evidence_v1` 压缩为 per-Gaussian aggregate。未发生 mutation 时 retention 是 implicit operation，Torch parameters 与 Adam state 不会被重复重建。
 
 ## View split
 

@@ -175,6 +175,9 @@ def build_capabilities(
         "atomic_mutation_plan_v1",
         "process_resource_collector_v1",
         "controlled_benchmark_variants_v1",
+        "bounded_training_hot_path_v1",
+        "prepared_density_evidence_v1",
+        "process_resource_collector_v2",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,

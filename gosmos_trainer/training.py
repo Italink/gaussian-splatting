@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,14 @@ import numpy as np
 from .contract import CHECKPOINT_SCHEMA, OUTPUT_PROFILE, ContractError, sha256_json
 from .dataset import CandidatePool, GosmosDataset
 from .density import (
+    CHANNEL_COVERAGE,
+    CHANNEL_DEPTH,
+    CHANNEL_FREE_SPACE,
+    CHANNEL_NORMAL,
+    CHANNEL_PRESSURE,
+    CHANNEL_RGB,
+    CHANNEL_SHELL,
+    AggregatedGaussianEvidence,
     BudgetEnvelope,
     GaussianMetadata,
     GaussianObservation,
@@ -58,7 +67,7 @@ class TrainingSummary:
     dataset_sha256: str
     supervision_fingerprint: str
     density_fingerprint: str
-    resources: dict[str, int | float]
+    resources: dict[str, int | float | str | None]
 
 
 def _training_arguments(total_updates: int) -> SimpleNamespace:
@@ -105,6 +114,7 @@ _APPEARANCE_RELATIVE_INVERSE_DEPTH_TOLERANCE = 0.05
 
 def _appearance_initialized_pool(
     dataset: GosmosDataset,
+    view_loader: Any | None = None,
 ) -> tuple[CandidatePool, int, int]:
     pool = dataset.candidates
     positions = pool.positions.astype(np.float64, copy=False)
@@ -114,9 +124,10 @@ def _appearance_initialized_pool(
     train_views = tuple(view for view in dataset.views if view.split == "train")
     if not train_views:
         train_views = dataset.views
+    load_view = view_loader or dataset.load_view
 
     for record in train_views:
-        target = dataset.load_view(record.camera_index)
+        target = load_view(record.camera_index)
         camera = target.camera
         camera_points = positions @ camera.rotation_rows.T + camera.translation
         depth = camera_points[:, 2]
@@ -275,14 +286,13 @@ def _build_render_cameras(
     return tuple(result)
 
 
-def _target(dataset: GosmosDataset, camera_index: int, torch: Any) -> TargetMoments:
-    view = dataset.load_view(camera_index)
+def _target_from_view(view: Any, torch: Any) -> TargetMoments:
 
     def chw(value: np.ndarray) -> Any:
         array = np.asarray(value, dtype=np.float32)
         if array.ndim == 2:
             array = array[..., None]
-        return torch.from_numpy(np.array(array.transpose(2, 0, 1), copy=True)).cuda()
+        return torch.from_numpy(np.array(array.transpose(2, 0, 1), copy=True))
 
     return TargetMoments(
         color=chw(view.premultiplied_color),
@@ -292,31 +302,206 @@ def _target(dataset: GosmosDataset, camera_index: int, torch: Any) -> TargetMome
     )
 
 
+def _move_target(
+    target: TargetMoments, device: Any, *, non_blocking: bool = False
+) -> TargetMoments:
+    def move(value: Any | None) -> Any | None:
+        if value is None:
+            return None
+        return value.to(device=device, non_blocking=non_blocking)
+
+    return TargetMoments(
+        color=move(target.color),
+        coverage=move(target.coverage),
+        inverse_depth=move(target.inverse_depth),
+        normal=move(target.normal),
+        boundary_mask=move(target.boundary_mask),
+        depth_discontinuity_mask=move(target.depth_discontinuity_mask),
+    )
+
+
+def _target(
+    dataset: GosmosDataset,
+    camera_index: int,
+    torch: Any,
+    device: Any = "cuda",
+) -> TargetMoments:
+    return _move_target(
+        _target_from_view(dataset.load_view(camera_index), torch), device
+    )
+
+
+class _TrainingTargetCache:
+    _GPU_CACHE_FRACTION = 0.25
+    _GPU_CACHE_LIMIT_BYTES = 8 * 1024**3
+
+    def __init__(
+        self,
+        dataset: GosmosDataset,
+        camera_indices: tuple[int, ...],
+        torch: Any,
+        device: Any,
+        *,
+        gpu_budget_bytes: int | None = None,
+    ):
+        self._device = torch.device(device)
+        self._source_views = {
+            index: dataset.load_view(index) for index in camera_indices
+        }
+        decoded = {
+            index: _target_from_view(view, torch)
+            for index, view in self._source_views.items()
+        }
+        self.decoded_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for target in decoded.values()
+            for tensor in (
+                target.color,
+                target.coverage,
+                target.inverse_depth,
+                target.normal,
+            )
+        )
+        if gpu_budget_bytes is None:
+            if self._device.type == "cuda":
+                free, _ = torch.cuda.mem_get_info(self._device)
+                gpu_budget_bytes = min(
+                    int(free * self._GPU_CACHE_FRACTION),
+                    self._GPU_CACHE_LIMIT_BYTES,
+                )
+            else:
+                gpu_budget_bytes = 0
+        use_gpu = (
+            self._device.type == "cuda"
+            and self.decoded_bytes <= gpu_budget_bytes
+        )
+        if use_gpu:
+            self._targets = {
+                index: _move_target(target, self._device)
+                for index, target in decoded.items()
+            }
+            self.strategy = "gpu_resident"
+        else:
+            if self._device.type == "cuda":
+                decoded = {
+                    index: TargetMoments(
+                        color=target.color.pin_memory(),
+                        coverage=target.coverage.pin_memory(),
+                        inverse_depth=target.inverse_depth.pin_memory(),
+                        normal=target.normal.pin_memory(),
+                        boundary_mask=(
+                            target.boundary_mask.pin_memory()
+                            if target.boundary_mask is not None
+                            else None
+                        ),
+                        depth_discontinuity_mask=(
+                            target.depth_discontinuity_mask.pin_memory()
+                            if target.depth_discontinuity_mask is not None
+                            else None
+                        ),
+                    )
+                    for index, target in decoded.items()
+                }
+            self._targets = decoded
+            self.strategy = "cpu_resident"
+
+    def get(self, camera_index: int) -> TargetMoments:
+        target = self._targets[camera_index]
+        if target.color.device == self._device:
+            return target
+        return _move_target(target, self._device, non_blocking=True)
+
+    def source_view(self, camera_index: int) -> Any:
+        return self._source_views[camera_index]
+
+    def release_source_views(self) -> None:
+        self._source_views.clear()
+
+
+class _SurfaceBatchCache:
+    def __init__(self, torch: Any):
+        self._torch = torch
+        self._closest_points = None
+        self._reference_normals = None
+        self._valid = None
+
+    def invalidate(self) -> None:
+        self._closest_points = None
+        self._reference_normals = None
+        self._valid = None
+
+    def _rebuild(
+        self, model: Any, metadata: tuple[GaussianMetadata, ...]
+    ) -> None:
+        if len(metadata) != int(model.get_xyz.shape[0]):
+            raise TrainingError(
+                "density_state_invalid", "Gaussian metadata row count changed"
+            )
+        device = model.get_xyz.device
+        dtype = model.get_xyz.dtype
+        self._closest_points = self._torch.tensor(
+            [item.anchor.position for item in metadata],
+            device=device,
+            dtype=dtype,
+        )
+        self._reference_normals = self._torch.tensor(
+            [item.anchor.normal for item in metadata],
+            device=device,
+            dtype=dtype,
+        )
+        self._valid = self._torch.ones(
+            len(metadata), device=device, dtype=self._torch.bool
+        )
+
+    def get(
+        self, model: Any, metadata: tuple[GaussianMetadata, ...]
+    ) -> SurfaceBatch:
+        if self._closest_points is None:
+            self._rebuild(model, metadata)
+        elif len(metadata) != int(model.get_xyz.shape[0]):
+            raise TrainingError(
+                "density_state_invalid", "Gaussian metadata row count changed"
+            )
+        return SurfaceBatch(
+            centers=model.get_xyz,
+            scales=model.get_scaling,
+            rotations=model.get_rotation,
+            closest_points=self._closest_points,
+            reference_normals=self._reference_normals,
+            valid=self._valid,
+        )
+
+
 def _surface_batch(
     model: Any, metadata: tuple[GaussianMetadata, ...], torch: Any
 ) -> SurfaceBatch:
-    if len(metadata) != int(model.get_xyz.shape[0]):
-        raise TrainingError(
-            "density_state_invalid", "Gaussian metadata row count changed"
-        )
-    closest = torch.tensor(
-        [item.anchor.position for item in metadata],
-        device="cuda",
-        dtype=model.get_xyz.dtype,
-    )
-    normals = torch.tensor(
-        [item.anchor.normal for item in metadata],
-        device="cuda",
-        dtype=model.get_xyz.dtype,
-    )
-    return SurfaceBatch(
-        centers=model.get_xyz,
-        scales=model.get_scaling,
-        rotations=model.get_rotation,
-        closest_points=closest,
-        reference_normals=normals,
-        valid=torch.ones(len(metadata), device="cuda", dtype=torch.bool),
-    )
+    return _SurfaceBatchCache(torch).get(model, metadata)
+
+
+def _density_evidence_update_indices(
+    profile: ExactGeometrySupervisionProfile,
+    total_updates: int,
+    train_view_count: int,
+) -> tuple[int, ...]:
+    if train_view_count < 1:
+        raise TrainingError("training_plan_invalid", "Training views are empty")
+    cycle_updates = []
+    previous_phase = profile.phase_for_update(0, total_updates).name
+    for update in range(1, total_updates):
+        phase = profile.phase_for_update(update, total_updates).name
+        if phase != previous_phase:
+            cycle_updates.append(update)
+        previous_phase = phase
+    if not cycle_updates or cycle_updates[-1] != total_updates - 1:
+        cycle_updates.append(total_updates - 1)
+
+    evidence_updates = []
+    previous_cycle = -1
+    for cycle_update in cycle_updates:
+        start = max(previous_cycle + 1, cycle_update - train_view_count + 1)
+        evidence_updates.extend(range(start, cycle_update + 1))
+        previous_cycle = cycle_update
+    return tuple(evidence_updates)
 
 
 def _render_moments(rendered: dict[str, Any]) -> RenderMoments:
@@ -394,6 +579,171 @@ def _observations(
             )
         )
     return tuple(observations)
+
+
+class _DensityEvidenceAccumulator:
+    _DIAGNOSTIC_TERMS = (
+        (CHANNEL_RGB, "rgb_l1"),
+        (CHANNEL_COVERAGE, "coverage"),
+        (CHANNEL_DEPTH, "depth_moment"),
+        (CHANNEL_NORMAL, "normal_moment"),
+        (CHANNEL_FREE_SPACE, "free_space"),
+    )
+
+    def __init__(self, torch: Any):
+        self._torch = torch
+        self._records: list[dict[str, Any]] = []
+
+    def add(self, result: SupervisionResult, camera_index: int) -> None:
+        if result.evidence is None:
+            raise TrainingError(
+                "density_evidence_missing", "Supervision evidence was not collected"
+            )
+        gaussian = result.evidence.gaussian
+        evidence_terms = {
+            channel.name for channel in result.evidence.pixel_channels
+        }
+        diagnostics = []
+        channels = []
+        for channel, term in self._DIAGNOSTIC_TERMS:
+            if term not in evidence_terms:
+                channels.append((channel, SignalSample(0.0, 0)))
+                continue
+            diagnostic = result.diagnostic(term)
+            diagnostics.append((channel, diagnostic))
+        values = (
+            self._torch.stack(
+                [diagnostic.value for _, diagnostic in diagnostics]
+            )
+            .detach()
+            .cpu()
+            .tolist()
+            if diagnostics
+            else []
+        )
+        channels.extend(
+            (
+                channel,
+                SignalSample(float(value), diagnostic.support_count),
+            )
+            for value, (channel, diagnostic) in zip(values, diagnostics)
+        )
+        self._records.append(
+            {
+                "camera_index": camera_index,
+                "stratum": "silhouette" if camera_index % 2 else "global",
+                "visibility": gaussian.visibility.detach(),
+                "contribution": gaussian.contribution.detach(),
+                "projected_footprint": gaussian.projected_footprint.detach(),
+                "hard_shell_eligible": gaussian.hard_shell_eligible.detach(),
+                "surface_distance": gaussian.surface_distance_meters.detach(),
+                "pressure": gaussian.optimization_pressure(),
+                "channels": dict(channels),
+            }
+        )
+
+    def aggregate(
+        self, metadata: tuple[GaussianMetadata, ...]
+    ) -> tuple[AggregatedGaussianEvidence, ...]:
+        if not self._records:
+            raise TrainingError(
+                "density_evidence_missing", "Density cycle has no evidence"
+            )
+        count = len(metadata)
+        for record in self._records:
+            if record["visibility"].shape != (count,):
+                raise TrainingError(
+                    "density_state_invalid", "Density evidence row count changed"
+                )
+
+        visibility = self._torch.stack(
+            [record["visibility"] for record in self._records]
+        )
+        visible_weights = visibility.to(self._records[0]["contribution"].dtype)
+        visible_count = visible_weights.sum(dim=0).clamp_min(1.0)
+        contribution = (
+            self._torch.stack(
+                [record["contribution"] for record in self._records]
+            )
+            * visible_weights
+        ).sum(dim=0) / visible_count
+        footprint = (
+            self._torch.stack(
+                [record["projected_footprint"] for record in self._records]
+            )
+            * visible_weights
+        ).sum(dim=0) / visible_count
+        surface_distance = self._torch.stack(
+            [record["surface_distance"] for record in self._records]
+        ).mean(dim=0)
+        pressure = self._torch.stack(
+            [record["pressure"] for record in self._records]
+        ).mean(dim=0)
+        hard_shell = self._torch.stack(
+            [record["hard_shell_eligible"] for record in self._records]
+        ).all(dim=0)
+        compact = (
+            self._torch.stack(
+                (contribution, footprint, surface_distance, pressure), dim=1
+            )
+            .detach()
+            .cpu()
+            .numpy()
+        )
+        hard_shell_values = hard_shell.detach().cpu().numpy()
+
+        global_samples = {}
+        for channel, _ in self._DIAGNOSTIC_TERMS:
+            samples = [record["channels"][channel] for record in self._records]
+            support = sum(sample.support_count for sample in samples)
+            value = (
+                math.fsum(
+                    sample.value * sample.support_count for sample in samples
+                )
+                / support
+                if support
+                else 0.0
+            )
+            global_samples[channel] = SignalSample(value, support)
+
+        view_count = len(self._records)
+        strata = tuple(sorted({record["stratum"] for record in self._records}))
+        result = []
+        for index, item in enumerate(metadata):
+            result.append(
+                AggregatedGaussianEvidence(
+                    stable_id=item.stable_id,
+                    view_count=view_count,
+                    strata=strata,
+                    contribution=float(compact[index, 0]),
+                    projected_footprint=float(compact[index, 1]),
+                    hard_shell_eligible=bool(hard_shell_values[index]),
+                    invalid=False,
+                    redundant=False,
+                    free_space_cycles=0,
+                    hard_shell_cycles=0,
+                    low_utility_cycles=0,
+                    channels=(
+                        (CHANNEL_RGB, global_samples[CHANNEL_RGB]),
+                        (CHANNEL_COVERAGE, global_samples[CHANNEL_COVERAGE]),
+                        (CHANNEL_DEPTH, global_samples[CHANNEL_DEPTH]),
+                        (CHANNEL_NORMAL, global_samples[CHANNEL_NORMAL]),
+                        (
+                            CHANNEL_SHELL,
+                            SignalSample(float(compact[index, 2]), view_count),
+                        ),
+                        (CHANNEL_FREE_SPACE, global_samples[CHANNEL_FREE_SPACE]),
+                        (
+                            CHANNEL_PRESSURE,
+                            SignalSample(float(compact[index, 3]), view_count),
+                        ),
+                    ),
+                )
+            )
+        return tuple(result)
+
+    def clear(self) -> None:
+        self._records.clear()
 
 
 def _compatibility(
@@ -629,6 +979,10 @@ def execute_training(
     torch.cuda.manual_seed_all(seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
     torch.cuda.reset_peak_memory_stats()
+    try:
+        resource_collector.initialize(torch)
+    except ResourceCollectionError as error:
+        raise TrainingError("resource_collection_failed", str(error)) from error
 
     extent = _asset_extent(dataset)
     profile: ExactGeometrySupervisionProfile = load_supervision_profile(
@@ -647,12 +1001,24 @@ def execute_training(
     )
     if not train_indices:
         train_indices = tuple(range(len(dataset.views)))
+    target_cache = _TrainingTargetCache(
+        dataset, train_indices, torch, torch.device("cuda")
+    )
+    writer.emit(
+        "lifecycle",
+        {
+            "state": "targets_cached",
+            "strategy": target_cache.strategy,
+            "decoded_bytes": target_cache.decoded_bytes,
+            "views": len(train_indices),
+        },
+    )
     arguments = _training_arguments(total_updates)
     model = GaussianModel(3, optimizer_type="default")
     resume = document["resume"]["checkpoint"]
     if resume is None:
         appearance_pool, observed_candidates, appearance_views = (
-            _appearance_initialized_pool(dataset)
+            _appearance_initialized_pool(dataset, target_cache.source_view)
         )
         writer.emit(
             "lifecycle",
@@ -677,6 +1043,7 @@ def execute_training(
             Path(resume), model, cameras, arguments, compatibility, total_updates, torch
         )
         writer.emit("lifecycle", {"state": "resumed", "completed": start_update})
+    target_cache.release_source_views()
     if len(metadata) > target_budget or len(metadata) > peak_budget:
         raise TrainingError(
             "budget_violation", "Initial Gaussian count violates the Budget Envelope"
@@ -706,10 +1073,30 @@ def execute_training(
 
     pipe = _pipeline_arguments()
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
-    observation_by_view: dict[str, tuple[GaussianObservation, ...]] = {}
-    last_phase = None
+    surface_cache = _SurfaceBatchCache(torch)
+    evidence_accumulator = _DensityEvidenceAccumulator(torch)
+    evidence_updates = set(
+        _density_evidence_update_indices(profile, total_updates, len(train_indices))
+    )
+    density_cycle_updates = {
+        update
+        for update in evidence_updates
+        if update == total_updates - 1
+        or (
+            update > 0
+            and profile.phase_for_update(update - 1, total_updates).name
+            != profile.phase_for_update(update, total_updates).name
+        )
+    }
+    validated_target_indices: set[int] = set()
+    validate_surface = True
+    event_interval = max(1, total_updates // 100)
     for update in range(start_update, total_updates):
         camera_index = train_indices[(seed + update) % len(train_indices)]
+        collect_evidence = update in evidence_updates
+        validate_values = (
+            camera_index not in validated_target_indices or validate_surface
+        )
         model.update_learning_rate(update + 1)
         rendered = render(
             cameras[camera_index],
@@ -719,38 +1106,44 @@ def execute_training(
             geometry_moments=True,
         )
         result = profile.evaluate(
-            _target(dataset, camera_index, torch),
+            target_cache.get(camera_index),
             _render_moments(rendered),
-            _surface_batch(model, metadata, torch),
+            surface_cache.get(model, metadata),
             _attribution(rendered),
             update,
             total_updates,
             extent,
+            validate_values=validate_values,
+            collect_support=collect_evidence,
+            collect_evidence=collect_evidence,
         )
-        if not torch.isfinite(result.total_loss).item():
+        validated_target_indices.add(camera_index)
+        validate_surface = False
+        final_loss = float(result.total_loss.detach().item())
+        if not math.isfinite(final_loss):
             raise TrainingError(
                 "nonfinite_loss", f"Loss became non-finite at update {update + 1}"
             )
         result.total_loss.backward()
-        final_loss = float(result.total_loss.detach().item())
-        observation_by_view[f"view_{camera_index:06d}"] = _observations(
-            result, metadata, camera_index
-        )
+        if collect_evidence:
+            evidence_accumulator.add(result, camera_index)
         model.optimizer.step()
         model.optimizer.zero_grad(set_to_none=True)
 
-        phase_changed = last_phase is not None and last_phase != result.phase.name
         final_update = update + 1 == total_updates
-        if phase_changed or final_update:
+        density_update = update in density_cycle_updates
+        if density_update:
+            density_started = time.perf_counter()
             snapshot = snapshot_from_gaussian_model(
                 model, metadata, cycle=result.phase.index
             )
-            observations = tuple(
-                observation
-                for view_id in sorted(observation_by_view)
-                for observation in observation_by_view[view_id]
+            snapshot_finished = time.perf_counter()
+            aggregated_evidence = evidence_accumulator.aggregate(metadata)
+            aggregate_finished = time.perf_counter()
+            window = density.prepared_evidence_window(
+                snapshot, aggregated_evidence, ()
             )
-            window = density.evidence_window(snapshot, observations, ())
+            window_finished = time.perf_counter()
             plan = density.plan(
                 snapshot,
                 window,
@@ -759,8 +1152,15 @@ def execute_training(
                 environment_fingerprint=document["trainer_fingerprint"][
                     "capability_sha256"
                 ],
+                trusted_inputs=True,
             )
-            metadata = apply_plan_to_gaussian_model(model, metadata, plan)
+            plan_finished = time.perf_counter()
+            metadata = apply_plan_to_gaussian_model(
+                model, metadata, plan, trusted=True
+            )
+            apply_finished = time.perf_counter()
+            surface_cache.invalidate()
+            validate_surface = True
             peak_gaussians = max(peak_gaussians, plan.peak_during_apply, len(metadata))
             if peak_gaussians > peak_budget or len(metadata) > target_budget:
                 raise TrainingError(
@@ -778,22 +1178,35 @@ def execute_training(
                     "ordinary_mutations": plan.diagnostics.ordinary_mutations,
                     "mandatory_mutations": plan.diagnostics.mandatory_mutations,
                     "saturation": plan.diagnostics.saturation,
+                    "snapshot_seconds": snapshot_finished - density_started,
+                    "aggregate_seconds": aggregate_finished - snapshot_finished,
+                    "window_seconds": window_finished - aggregate_finished,
+                    "plan_seconds": plan_finished - window_finished,
+                    "apply_seconds": apply_finished - plan_finished,
                 },
             )
-            observation_by_view.clear()
-        last_phase = result.phase.name
+            evidence_accumulator.clear()
 
         completed = update + 1
-        writer.emit("progress", {"completed": completed, "total": total_updates})
-        writer.emit(
-            "metric",
-            {
-                "update": completed,
-                "loss": final_loss,
-                "phase": result.phase.name,
-                "gaussians": len(metadata),
-            },
+        emit_update = (
+            completed == start_update + 1
+            or final_update
+            or density_update
+            or completed % event_interval == 0
         )
+        if emit_update:
+            writer.emit(
+                "progress", {"completed": completed, "total": total_updates}
+            )
+            writer.emit(
+                "metric",
+                {
+                    "update": completed,
+                    "loss": final_loss,
+                    "phase": result.phase.name,
+                    "gaussians": len(metadata),
+                },
+            )
         if completed == total_updates or completed % max(1, total_updates // 10) == 0:
             try:
                 resources = resource_collector.sample(torch)

@@ -114,6 +114,7 @@ def apply_plan_to_gaussian_model(
     plan: MutationPlan,
     *,
     commit_hook: Callable[[int, str], None] | None = None,
+    trusted: bool = False,
 ) -> tuple[GaussianMetadata, ...]:
     if plan.schema != MUTATION_PLAN_SCHEMA or model.optimizer is None:
         raise DensityContractError(
@@ -123,9 +124,17 @@ def apply_plan_to_gaussian_model(
         raise DensityContractError(
             "plan_invalid", "Mutation Plan does not match Gaussian metadata"
         )
-    final = validate_mutation_plan(
-        plan, tuple(item.stable_id for item in metadata)
+    final = (
+        tuple(sorted(plan.final_gaussians, key=lambda item: item.metadata.stable_id))
+        if trusted
+        else validate_mutation_plan(
+            plan, tuple(item.stable_id for item in metadata)
+        )
     )
+    current_ids = tuple(item.stable_id for item in metadata)
+    final_ids = tuple(item.metadata.stable_id for item in final)
+    if not plan.operations and final_ids == current_ids:
+        return metadata
     old_index = {item.stable_id: index for index, item in enumerate(metadata)}
 
     groups = {group.get("name"): group for group in model.optimizer.param_groups}

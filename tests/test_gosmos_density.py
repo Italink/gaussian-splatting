@@ -308,6 +308,32 @@ class DensityPolicyTests(unittest.TestCase):
         self.assertAlmostEqual(3.0, aggregate.channel(CHANNEL_RGB).value)
         self.assertEqual(64, aggregate.channel(CHANNEL_DEPTH).support_count)
 
+    def test_prepared_evidence_preserves_policy_decisions_deterministically(self):
+        window = _window(self.policy, self.snapshot)
+        aggregated = self.policy.aggregate_evidence(self.snapshot, window)
+        first_window = self.policy.prepared_evidence_window(
+            self.snapshot, aggregated, ()
+        )
+        second_window = self.policy.prepared_evidence_window(
+            self.snapshot, tuple(reversed(aggregated)), ()
+        )
+
+        self.assertEqual(first_window.fingerprint, second_window.fingerprint)
+        standard = self.policy.plan(
+            self.snapshot, window, _joint(), BudgetEnvelope(3, 4)
+        )
+        prepared = self.policy.plan(
+            self.snapshot, first_window, _joint(), BudgetEnvelope(3, 4)
+        )
+        self.assertEqual(standard.operations, prepared.operations)
+        self.assertEqual(standard.final_gaussians, prepared.final_gaussians)
+        self.assertEqual(standard.diagnostics, prepared.diagnostics)
+
+        with self.assertRaises(DensityContractError):
+            self.policy.prepared_evidence_window(
+                self.snapshot, aggregated[:-1], ()
+            )
+
     def test_black_and_weak_texture_are_not_pruned_by_rgb_or_opacity(self):
         overrides = {
             item.metadata.stable_id: {CHANNEL_RGB: 0.0, CHANNEL_PRESSURE: 0.0}
@@ -766,7 +792,7 @@ class ControlledLegacyDensityTests(unittest.TestCase):
                 self.snapshot, window, phase, BudgetEnvelope(3, 4)
             )
             self.assertEqual(0, plan.diagnostics.ordinary_mutations)
-            self.assertEqual({"keep"}, {item.kind for item in plan.operations})
+            self.assertEqual((), plan.operations)
 
     def test_large_footprint_uses_legacy_split_without_exceeding_budget(self):
         highest = self.snapshot.gaussians[0].metadata.stable_id

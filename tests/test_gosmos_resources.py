@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from gosmos_trainer.resources import (
+    DeviceProcessMemorySnapshot,
     ProcessMemorySnapshot,
     TrainingResourceCollector,
     process_memory_snapshot,
@@ -46,10 +47,20 @@ class ResourceCollectorTests(unittest.TestCase):
         collector = TrainingResourceCollector(
             clock=lambda: next(ticks),
             process_sampler=lambda: ProcessMemorySnapshot(500, 600),
+            device_process_sampler=lambda: DeviceProcessMemorySnapshot(
+                used_bytes=250, source="test"
+            ),
         )
+        collector.initialize(FakeTorch())
         result = collector.sample(FakeTorch())
         self.assertEqual(2.5, result["training_wall_seconds"])
         self.assertEqual(300, result["gpu_memory_used_bytes"])
+        self.assertEqual(300, result["device_memory_baseline_bytes"])
+        self.assertEqual(300, result["sampled_peak_device_memory_used_bytes"])
+        self.assertEqual(0, result["sampled_peak_device_memory_delta_bytes"])
+        self.assertEqual(250, result["process_gpu_memory_used_bytes"])
+        self.assertEqual(250, result["peak_process_gpu_memory_used_bytes"])
+        self.assertEqual("test", result["process_gpu_memory_source"])
         self.assertEqual(200, result["peak_gpu_memory_allocated_bytes"])
         self.assertEqual(400, result["peak_gpu_memory_reserved_bytes"])
         self.assertEqual(500, result["process_ram_bytes"])

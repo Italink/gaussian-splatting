@@ -212,7 +212,7 @@ class DensityEvidence:
 class SupervisionResult:
     total_loss: Tensor
     diagnostics: tuple[TermDiagnostic, ...]
-    evidence: DensityEvidence
+    evidence: DensityEvidence | None
     phase: PhaseState
     shell_bands: ShellBands
     profile_fingerprint: str
@@ -403,13 +403,19 @@ def _require_finite(name: str, tensor: Tensor) -> None:
 
 
 def _require_chw(
-    name: str, tensor: Tensor, channels: int, shape: tuple[int, int] | None = None
+    name: str,
+    tensor: Tensor,
+    channels: int,
+    shape: tuple[int, int] | None = None,
+    *,
+    validate_values: bool = True,
 ) -> tuple[int, int]:
     if tensor.ndim != 3 or tensor.shape[0] != channels:
         raise SupervisionContractError(
             "invalid_tensor", f"{name} must have shape ({channels}, height, width)"
         )
-    _require_finite(name, tensor)
+    if validate_values:
+        _require_finite(name, tensor)
     actual = (tensor.shape[1], tensor.shape[2])
     if shape is not None and actual != shape:
         raise SupervisionContractError(
@@ -442,12 +448,15 @@ def _require_tensor_domain(
             )
 
 
-def _masked_mean(values: Tensor, valid: Tensor) -> tuple[Tensor, int]:
+def _masked_mean(
+    values: Tensor, valid: Tensor, *, collect_support: bool = True
+) -> tuple[Tensor, int]:
     if values.shape != valid.shape:
         raise RuntimeError("Masked reduction shapes do not match")
     weights = valid.to(values.dtype)
-    support = int(valid.sum().item())
-    denominator = max(support, 1)
+    support_tensor = weights.sum()
+    support = int(support_tensor.item()) if collect_support else -1
+    denominator = support_tensor.clamp_min(1.0)
     return (values * weights).sum() / denominator, support
 
 
@@ -544,6 +553,8 @@ class ExactGeometrySupervisionProfile:
         self._definition = definition
         self._shell_multiplier = shell_multiplier
         self._definition_sha256 = _sha256(definition)
+        self._phase_cache: dict[int, tuple[PhaseState, ...]] = {}
+        self._fingerprint_cache: dict[tuple[float, int], str] = {}
 
     @property
     def profile_id(self) -> str:
@@ -595,6 +606,9 @@ class ExactGeometrySupervisionProfile:
             raise SupervisionContractError(
                 "phase_invalid", "total_updates must cover every supervision phase"
             )
+        cached = self._phase_cache.get(total_updates)
+        if cached is not None:
+            return cached
 
         start = 0
         states = []
@@ -627,7 +641,9 @@ class ExactGeometrySupervisionProfile:
             start = end
         if start != total_updates:
             raise RuntimeError("Phase definition does not cover total_updates")
-        return tuple(states)
+        result = tuple(states)
+        self._phase_cache[total_updates] = result
+        return result
 
     def phase_for_update(self, update: int, total_updates: int) -> PhaseState:
         if isinstance(update, bool) or not isinstance(update, int):
@@ -682,6 +698,10 @@ class ExactGeometrySupervisionProfile:
             raise SupervisionContractError(
                 "phase_invalid", "total_updates must cover every supervision phase"
             )
+        cache_key = (float(asset_extent_meters), total_updates)
+        cached = self._fingerprint_cache.get(cache_key)
+        if cached is not None:
+            return cached
         transitions = [
             {
                 "name": state.name,
@@ -706,7 +726,9 @@ class ExactGeometrySupervisionProfile:
             "total_updates": total_updates,
             "phases": transitions,
         }
-        return _sha256(surface)
+        result = _sha256(surface)
+        self._fingerprint_cache[cache_key] = result
+        return result
 
     def evaluate(
         self,
@@ -717,22 +739,71 @@ class ExactGeometrySupervisionProfile:
         update: int,
         total_updates: int,
         asset_extent_meters: float,
+        *,
+        validate_values: bool = True,
+        collect_support: bool = True,
+        collect_evidence: bool = True,
     ) -> SupervisionResult:
         phase = self.phase_for_update(update, total_updates)
         bands = self.shell_bands(asset_extent_meters)
-        image_shape = _require_chw("target.color", target.color, 3)
-        _require_chw("target.coverage", target.coverage, 1, image_shape)
-        _require_chw("target.inverse_depth", target.inverse_depth, 1, image_shape)
-        _require_chw("target.normal", target.normal, 3, image_shape)
-        _require_chw("render.color", render.color, 3, image_shape)
-        _require_chw("render.alpha", render.alpha, 1, image_shape)
-        _require_chw("render.inverse_depth", render.inverse_depth, 1, image_shape)
-        _require_chw("render.normal", render.normal, 3, image_shape)
+        image_shape = _require_chw(
+            "target.color", target.color, 3, validate_values=validate_values
+        )
+        _require_chw(
+            "target.coverage",
+            target.coverage,
+            1,
+            image_shape,
+            validate_values=validate_values,
+        )
+        _require_chw(
+            "target.inverse_depth",
+            target.inverse_depth,
+            1,
+            image_shape,
+            validate_values=validate_values,
+        )
+        _require_chw(
+            "target.normal",
+            target.normal,
+            3,
+            image_shape,
+            validate_values=validate_values,
+        )
+        _require_chw(
+            "render.color",
+            render.color,
+            3,
+            image_shape,
+            validate_values=validate_values,
+        )
+        _require_chw(
+            "render.alpha",
+            render.alpha,
+            1,
+            image_shape,
+            validate_values=validate_values,
+        )
+        _require_chw(
+            "render.inverse_depth",
+            render.inverse_depth,
+            1,
+            image_shape,
+            validate_values=validate_values,
+        )
+        _require_chw(
+            "render.normal",
+            render.normal,
+            3,
+            image_shape,
+            validate_values=validate_values,
+        )
         _require_chw(
             "render.inverse_depth_squared",
             render.inverse_depth_squared,
             1,
             image_shape,
+            validate_values=validate_values,
         )
         if target.boundary_mask is not None:
             _require_bool_mask(
@@ -744,11 +815,14 @@ class ExactGeometrySupervisionProfile:
                 target.depth_discontinuity_mask,
                 image_shape,
             )
-        if (target.coverage < 0.0).any().item() or (target.coverage > 1.0).any().item():
+        if validate_values and (
+            (target.coverage < 0.0).any().item()
+            or (target.coverage > 1.0).any().item()
+        ):
             raise SupervisionContractError(
                 "target_invalid", "target.coverage must be within [0, 1]"
             )
-        if (target.inverse_depth < 0.0).any().item():
+        if validate_values and (target.inverse_depth < 0.0).any().item():
             raise SupervisionContractError(
                 "target_invalid", "target.inverse_depth must be nonnegative"
             )
@@ -765,12 +839,13 @@ class ExactGeometrySupervisionProfile:
                 raise SupervisionContractError(
                     "invalid_tensor", f"{name} has invalid shape"
                 )
-            _require_finite(name, tensor)
+            if validate_values:
+                _require_finite(name, tensor)
         if surface.valid.dtype != torch.bool or surface.valid.shape != (point_count,):
             raise SupervisionContractError(
                 "invalid_tensor", "surface.valid must have bool shape (num_points,)"
             )
-        if (surface.scales <= 0.0).any().item():
+        if validate_values and (surface.scales <= 0.0).any().item():
             raise SupervisionContractError(
                 "invalid_tensor", "surface.scales must be positive"
             )
@@ -787,13 +862,14 @@ class ExactGeometrySupervisionProfile:
                 raise SupervisionContractError(
                     "invalid_tensor", f"{name} has invalid dtype"
                 )
-            if dtype is None:
+            if dtype is None and validate_values:
                 _require_finite(name, tensor)
         if attribution.means2d.shape != (point_count, 3):
             raise SupervisionContractError(
                 "invalid_tensor", "attribution.means2d must have shape (num_points, 3)"
             )
-        _require_finite("attribution.means2d", attribution.means2d)
+        if validate_values:
+            _require_finite("attribution.means2d", attribution.means2d)
 
         float_tensors = (
             ("target.coverage", target.coverage),
@@ -835,11 +911,13 @@ class ExactGeometrySupervisionProfile:
         depth_floor = _float(self._definition.depth_relative_floor)
         huber_beta = _float(self._definition.relative_huber_beta)
         charbonnier_epsilon = _float(self._definition.charbonnier_epsilon)
-        if (surface.rotations.norm(dim=1) <= epsilon).any().item():
+        if validate_values and (
+            surface.rotations.norm(dim=1) <= epsilon
+        ).any().item():
             raise SupervisionContractError(
                 "invalid_tensor", "surface.rotations must be nonzero quaternions"
             )
-        if (
+        if validate_values and (
             (surface.valid & (surface.reference_normals.norm(dim=1) <= epsilon))
             .any()
             .item()
@@ -989,21 +1067,24 @@ class ExactGeometrySupervisionProfile:
         evidence_channels = []
         evidence_names = set(self._definition.evidence_terms)
         for term in ALL_TERMS:
-            value, support = _masked_mean(loss_maps[term], masks[term])
+            value, support = _masked_mean(
+                loss_maps[term], masks[term], collect_support=collect_support
+            )
             weight = phase.weight(term)
             weighted = value * weight
             total_loss = total_loss + weighted
-            diagnostics.append(
-                TermDiagnostic(
-                    name=term,
-                    value=value.detach(),
-                    weighted_value=weighted.detach(),
-                    weight=weight,
-                    support_count=support,
-                    unit=units[term],
+            if collect_evidence:
+                diagnostics.append(
+                    TermDiagnostic(
+                        name=term,
+                        value=value.detach(),
+                        weighted_value=weighted.detach(),
+                        weight=weight,
+                        support_count=support,
+                        unit=units[term],
+                    )
                 )
-            )
-            if term in evidence_names:
+            if collect_evidence and term in evidence_names:
                 evidence_channels.append(
                     EvidenceChannel(
                         name=term,
@@ -1014,33 +1095,35 @@ class ExactGeometrySupervisionProfile:
                     )
                 )
 
-        gaussian_evidence = GaussianEvidence(
-            visibility=attribution.visibility.detach(),
-            contribution=attribution.contribution.detach(),
-            projected_footprint=attribution.projected_footprint.detach(),
-            means2d=attribution.means2d,
-            hard_shell_eligible=(
-                surface.valid & (surface_distance.detach() <= bands.hard_meters)
-                if self._definition.hard_shell_evidence
-                else torch.ones_like(surface.valid)
-            ),
-            surface_distance_meters=(
-                surface_distance.detach()
-                if self._definition.hard_shell_evidence
-                else torch.zeros_like(surface_distance)
-            ),
-            axis_error=(
-                axis_error.detach()
-                if self._definition.hard_shell_evidence
-                else torch.zeros_like(axis_error)
-            ),
-            normal_thickness_ratio=(
-                thickness_ratio.detach()
-                if self._definition.hard_shell_evidence
-                else torch.zeros_like(thickness_ratio)
-            ),
-        )
-        evidence = DensityEvidence(tuple(evidence_channels), gaussian_evidence)
+        evidence = None
+        if collect_evidence:
+            gaussian_evidence = GaussianEvidence(
+                visibility=attribution.visibility.detach(),
+                contribution=attribution.contribution.detach(),
+                projected_footprint=attribution.projected_footprint.detach(),
+                means2d=attribution.means2d,
+                hard_shell_eligible=(
+                    surface.valid & (surface_distance.detach() <= bands.hard_meters)
+                    if self._definition.hard_shell_evidence
+                    else torch.ones_like(surface.valid)
+                ),
+                surface_distance_meters=(
+                    surface_distance.detach()
+                    if self._definition.hard_shell_evidence
+                    else torch.zeros_like(surface_distance)
+                ),
+                axis_error=(
+                    axis_error.detach()
+                    if self._definition.hard_shell_evidence
+                    else torch.zeros_like(axis_error)
+                ),
+                normal_thickness_ratio=(
+                    thickness_ratio.detach()
+                    if self._definition.hard_shell_evidence
+                    else torch.zeros_like(thickness_ratio)
+                ),
+            )
+            evidence = DensityEvidence(tuple(evidence_channels), gaussian_evidence)
         return SupervisionResult(
             total_loss=total_loss,
             diagnostics=tuple(diagnostics),

@@ -19,6 +19,12 @@ class ProcessMemorySnapshot:
     peak_resident_bytes: int
 
 
+@dataclass(frozen=True)
+class DeviceProcessMemorySnapshot:
+    used_bytes: int | None
+    source: str
+
+
 def _windows_process_memory() -> ProcessMemorySnapshot:
     from ctypes import wintypes
 
@@ -88,32 +94,124 @@ def process_memory_snapshot() -> ProcessMemorySnapshot:
     return snapshot
 
 
+def device_process_memory_snapshot() -> DeviceProcessMemorySnapshot:
+    try:
+        import pynvml
+    except ImportError:
+        return DeviceProcessMemorySnapshot(None, "unavailable:nvml_not_installed")
+
+    try:
+        pynvml.nvmlInit()
+        process_id = os.getpid()
+        used_bytes = 0
+        matched = False
+        for device_index in range(pynvml.nvmlDeviceGetCount()):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+            processes = []
+            for query in (
+                pynvml.nvmlDeviceGetComputeRunningProcesses,
+                pynvml.nvmlDeviceGetGraphicsRunningProcesses,
+            ):
+                try:
+                    processes.extend(query(handle))
+                except pynvml.NVMLError:
+                    continue
+            for process in processes:
+                if process.pid != process_id:
+                    continue
+                value = getattr(process, "usedGpuMemory", None)
+                unavailable = getattr(pynvml, "NVML_VALUE_NOT_AVAILABLE", None)
+                if value is None or value == unavailable:
+                    return DeviceProcessMemorySnapshot(
+                        None, "unavailable:nvml_process_memory"
+                    )
+                used_bytes += int(value)
+                matched = True
+        if not matched:
+            return DeviceProcessMemorySnapshot(None, "unavailable:nvml_process_absent")
+        return DeviceProcessMemorySnapshot(used_bytes, "nvml_process")
+    except (OSError, RuntimeError, ValueError, pynvml.NVMLError):
+        return DeviceProcessMemorySnapshot(None, "unavailable:nvml_error")
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except pynvml.NVMLError:
+            pass
+
+
 class TrainingResourceCollector:
     def __init__(
         self,
         *,
         clock: Callable[[], float] = time.perf_counter,
         process_sampler: Callable[[], ProcessMemorySnapshot] = process_memory_snapshot,
+        device_process_sampler: Callable[
+            [], DeviceProcessMemorySnapshot
+        ] = device_process_memory_snapshot,
     ):
         self._clock = clock
         self._process_sampler = process_sampler
+        self._device_process_sampler = device_process_sampler
         self._started = clock()
+        self._device_memory_baseline_bytes: int | None = None
+        self._sampled_peak_device_memory_used_bytes: int | None = None
+        self._peak_process_gpu_memory_used_bytes: int | None = None
 
-    def sample(self, torch: Any) -> dict[str, int | float]:
+    def initialize(self, torch: Any) -> None:
+        try:
+            free, total = torch.cuda.mem_get_info()
+            used = int(total - free)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ResourceCollectionError(
+                f"Unable to initialize resource collection: {error}"
+            ) from error
+        if used < 0:
+            raise ResourceCollectionError("Device memory baseline is invalid")
+        self._device_memory_baseline_bytes = used
+        self._sampled_peak_device_memory_used_bytes = used
+
+    def sample(self, torch: Any) -> dict[str, int | float | str | None]:
+        if self._device_memory_baseline_bytes is None:
+            self.initialize(torch)
         try:
             free, total = torch.cuda.mem_get_info()
             process = self._process_sampler()
+            process_gpu = self._device_process_sampler()
             elapsed = self._clock() - self._started
-            values: dict[str, int | float] = {
+            device_used = int(total - free)
+            self._sampled_peak_device_memory_used_bytes = max(
+                self._sampled_peak_device_memory_used_bytes or 0,
+                device_used,
+            )
+            if process_gpu.used_bytes is not None:
+                self._peak_process_gpu_memory_used_bytes = max(
+                    self._peak_process_gpu_memory_used_bytes or 0,
+                    process_gpu.used_bytes,
+                )
+            baseline = self._device_memory_baseline_bytes
+            sampled_peak = self._sampled_peak_device_memory_used_bytes
+            values: dict[str, int | float | str | None] = {
                 "training_wall_seconds": float(elapsed),
-                "gpu_memory_used_bytes": int(total - free),
+                "gpu_memory_used_bytes": device_used,
                 "gpu_memory_total_bytes": int(total),
+                "gpu_memory_scope": "device_global_snapshot",
+                "device_memory_baseline_bytes": baseline,
+                "sampled_peak_device_memory_used_bytes": sampled_peak,
+                "sampled_peak_device_memory_delta_bytes": max(
+                    0, sampled_peak - baseline
+                ),
+                "process_gpu_memory_used_bytes": process_gpu.used_bytes,
+                "peak_process_gpu_memory_used_bytes": (
+                    self._peak_process_gpu_memory_used_bytes
+                ),
+                "process_gpu_memory_source": process_gpu.source,
                 "gpu_memory_allocated_bytes": int(torch.cuda.memory_allocated()),
                 "peak_gpu_memory_allocated_bytes": int(
                     torch.cuda.max_memory_allocated()
                 ),
                 "gpu_memory_reserved_bytes": int(torch.cuda.memory_reserved()),
                 "peak_gpu_memory_reserved_bytes": int(torch.cuda.max_memory_reserved()),
+                "pytorch_memory_scope": "process_allocator",
                 "process_ram_bytes": process.resident_bytes,
                 "peak_process_ram_bytes": process.peak_resident_bytes,
             }
