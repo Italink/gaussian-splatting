@@ -12,7 +12,13 @@ from typing import Any
 
 import numpy as np
 
-from .contract import CHECKPOINT_SCHEMA, OUTPUT_PROFILE, ContractError, sha256_json
+from .contract import (
+    CHECKPOINT_SCHEMA,
+    DENSITY_POLICY,
+    OUTPUT_PROFILE,
+    ContractError,
+    sha256_json,
+)
 from .dataset import CandidatePool, GosmosDataset
 from .density import (
     CHANNEL_COVERAGE,
@@ -24,9 +30,11 @@ from .density import (
     CHANNEL_SHELL,
     AggregatedGaussianEvidence,
     BudgetEnvelope,
+    CandidateSource,
     GaussianMetadata,
     GaussianObservation,
     SignalSample,
+    SurfaceDemand,
     candidate_sources_from_pool,
     load_density_policy,
     phase_from_supervision,
@@ -39,6 +47,10 @@ from .supervision import (
     RenderMoments,
     SupervisionResult,
     SurfaceBatch,
+    TERM_COVERAGE,
+    TERM_DEPTH_MOMENT,
+    TERM_NORMAL_MOMENT,
+    TERM_RGB_L1,
     TargetMoments,
     load_supervision_profile,
 )
@@ -487,7 +499,7 @@ def _surface_batch(
     return _SurfaceBatchCache(torch).get(model, metadata)
 
 
-def _density_evidence_update_indices(
+def _density_cycle_update_indices(
     profile: ExactGeometrySupervisionProfile,
     total_updates: int,
     train_view_count: int,
@@ -495,12 +507,28 @@ def _density_evidence_update_indices(
     if train_view_count < 1:
         raise TrainingError("training_plan_invalid", "Training views are empty")
     cycle_updates = []
-    previous_phase = profile.phase_for_update(0, total_updates).name
-    for update in range(1, total_updates):
-        phase = profile.phase_for_update(update, total_updates).name
-        if phase != previous_phase and update < total_updates - 1:
+    epoch_start = None
+    for update in range(total_updates):
+        phase = profile.phase_for_update(update, total_updates)
+        if not phase.allows_net_densification:
+            epoch_start = None
+            continue
+        if epoch_start is None:
+            epoch_start = update
+        if update - epoch_start + 1 == train_view_count:
             cycle_updates.append(update)
-        previous_phase = phase
+            epoch_start = update + 1
+    return tuple(cycle_updates)
+
+
+def _density_evidence_update_indices(
+    profile: ExactGeometrySupervisionProfile,
+    total_updates: int,
+    train_view_count: int,
+) -> tuple[int, ...]:
+    cycle_updates = _density_cycle_update_indices(
+        profile, total_updates, train_view_count
+    )
 
     evidence_updates = []
     previous_cycle = -1
@@ -509,6 +537,216 @@ def _density_evidence_update_indices(
         evidence_updates.extend(range(start, cycle_update + 1))
         previous_cycle = cycle_update
     return tuple(evidence_updates)
+
+
+class _SurfaceDemandAccumulator:
+    _TERM_CHANNELS = {
+        TERM_RGB_L1: CHANNEL_RGB,
+        TERM_COVERAGE: CHANNEL_COVERAGE,
+        TERM_DEPTH_MOMENT: CHANNEL_DEPTH,
+        TERM_NORMAL_MOMENT: CHANNEL_NORMAL,
+    }
+    _CHANNEL_ORDER = (
+        CHANNEL_COVERAGE,
+        CHANNEL_DEPTH,
+        CHANNEL_NORMAL,
+        CHANNEL_RGB,
+    )
+
+    def __init__(
+        self,
+        torch: Any,
+        *,
+        max_per_view: int = 64,
+        nms_radius: int = 4,
+        barycentric_bins: int = 256,
+        minimum_views: int = 2,
+        score_threshold: float = 0.05,
+    ):
+        if (
+            max_per_view < 1
+            or nms_radius < 0
+            or barycentric_bins < 1
+            or minimum_views < 1
+            or not math.isfinite(score_threshold)
+            or score_threshold <= 0.0
+        ):
+            raise ValueError("Surface Demand accumulator settings are invalid")
+        self._torch = torch
+        self._max_per_view = max_per_view
+        self._nms_radius = nms_radius
+        self._barycentric_bins = barycentric_bins
+        self._minimum_views = minimum_views
+        self._score_threshold = score_threshold
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._history: dict[str, tuple[int, int]] = {}
+        self._cycle = 0
+
+    def _source_id(self, query: Any) -> str:
+        bins = tuple(
+            int(round(float(value) * self._barycentric_bins))
+            for value in query.barycentric
+        )
+        return (
+            f"surface-demand/v1:{int(query.triangle_index)}:"
+            f"{bins[0]}:{bins[1]}:{bins[2]}"
+        )
+
+    def add(
+        self,
+        target: TargetMoments,
+        evidence: Any,
+        camera: Any,
+        surface_query: Any,
+        camera_index: int,
+    ) -> None:
+        channels = {
+            self._TERM_CHANNELS[channel.name]: channel
+            for channel in evidence.pixel_channels
+            if channel.name in self._TERM_CHANNELS
+        }
+        if not channels:
+            return
+        foreground = target.coverage > 0.0
+        score = self._torch.zeros_like(target.coverage)
+        for channel in channels.values():
+            valid = channel.valid & foreground
+            score = self._torch.maximum(
+                score,
+                self._torch.where(valid, channel.values, self._torch.zeros_like(score)),
+            )
+        score_plane = score[0]
+        foreground_plane = foreground[0]
+        if self._nms_radius > 0:
+            radius = self._nms_radius
+            pooled = self._torch.nn.functional.max_pool2d(
+                score_plane[None, None],
+                kernel_size=2 * radius + 1,
+                stride=1,
+                padding=radius,
+            )[0, 0]
+            eligible = score_plane >= pooled
+        else:
+            eligible = self._torch.ones_like(foreground_plane)
+        eligible &= foreground_plane & (score_plane >= self._score_threshold)
+        eligible_count = int(eligible.sum().item())
+        if eligible_count == 0:
+            return
+        flat_score = self._torch.where(
+            eligible,
+            score_plane,
+            self._torch.full_like(score_plane, -self._torch.inf),
+        ).reshape(-1)
+        count = min(self._max_per_view, eligible_count)
+        selected_score, selected_index = self._torch.topk(
+            flat_score, count, sorted=True
+        )
+        selected_score_values = selected_score.detach().cpu().tolist()
+        selected_indices = selected_index.detach().cpu().tolist()
+        width = int(score_plane.shape[1])
+
+        for residual_score, flat_index in sorted(
+            zip(selected_score_values, selected_indices),
+            key=lambda item: (-item[0], item[1]),
+        ):
+            pixel_y, pixel_x = divmod(int(flat_index), width)
+            coverage = float(target.coverage[0, pixel_y, pixel_x].item())
+            inverse_depth = float(
+                target.inverse_depth[0, pixel_y, pixel_x].item()
+            ) / max(coverage, 1.0e-12)
+            if not math.isfinite(inverse_depth) or inverse_depth <= 0.0:
+                continue
+            depth = 1.0 / inverse_depth
+            camera_point = np.asarray(
+                [
+                    (pixel_x + 0.5 - camera.cx) * depth / camera.fx,
+                    (pixel_y + 0.5 - camera.cy) * depth / camera.fy,
+                    depth,
+                ],
+                dtype=np.float64,
+            )
+            world_point = camera.rotation_rows.T @ (
+                camera_point - camera.translation
+            )
+            query = surface_query.nearest(world_point)
+            source_id = self._source_id(query)
+            conditional_color = (
+                target.color[:, pixel_y, pixel_x] / max(coverage, 1.0e-12)
+            ).detach().cpu().numpy()
+            source = CandidateSource(
+                source_id=source_id,
+                position=tuple(float(value) for value in query.closest_point),
+                normal=tuple(float(value) for value in query.reference_normal),
+                tangent=None,
+                base_color=tuple(
+                    float(value) for value in np.clip(conditional_color, 0.0, 1.0)
+                ),
+                material_index=int(query.material_index),
+                priority=float(residual_score),
+                valid=True,
+                local_spacing_meters=max(
+                    depth / float(camera.fx),
+                    depth / float(camera.fy),
+                    1.0e-6,
+                ),
+            )
+            pending = self._pending.setdefault(
+                source_id,
+                {
+                    "source": source,
+                    "views": set(),
+                    "channels": {},
+                },
+            )
+            if source.priority > pending["source"].priority:
+                pending["source"] = source
+            pending["views"].add(int(camera_index))
+            for channel_name, channel in channels.items():
+                if not bool(channel.valid[0, pixel_y, pixel_x].item()):
+                    continue
+                value = float(channel.values[0, pixel_y, pixel_x].item())
+                total, support = pending["channels"].get(channel_name, (0.0, 0))
+                pending["channels"][channel_name] = (total + value, support + 1)
+
+    def finish_cycle(self) -> tuple[SurfaceDemand, ...]:
+        demands = []
+        for source_id in sorted(self._pending):
+            pending = self._pending[source_id]
+            if len(pending["views"]) < self._minimum_views:
+                continue
+            last_cycle, previous_persistence = self._history.get(
+                source_id, (-2, 0)
+            )
+            persistence = (
+                previous_persistence + 1
+                if last_cycle == self._cycle - 1
+                else 1
+            )
+            self._history[source_id] = (self._cycle, persistence)
+            samples = []
+            for channel_name in self._CHANNEL_ORDER:
+                total, support = pending["channels"].get(channel_name, (0.0, 0))
+                samples.append(
+                    (
+                        channel_name,
+                        SignalSample(total / support if support else 0.0, support),
+                    )
+                )
+            demands.append(
+                SurfaceDemand(
+                    source=pending["source"],
+                    persistence_cycles=persistence,
+                    channels=tuple(samples),
+                )
+            )
+        self._pending.clear()
+        self._history = {
+            source_id: state
+            for source_id, state in self._history.items()
+            if state[0] >= self._cycle - 1
+        }
+        self._cycle += 1
+        return tuple(demands)
 
 
 def _render_moments(rendered: dict[str, Any]) -> RenderMoments:
@@ -1082,19 +1320,17 @@ def execute_training(
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
     surface_cache = _SurfaceBatchCache(torch)
     evidence_accumulator = _DensityEvidenceAccumulator(torch)
+    demand_accumulator = _SurfaceDemandAccumulator(torch)
     evidence_updates = set(
         _density_evidence_update_indices(profile, total_updates, len(train_indices))
     )
-    density_cycle_updates = {
-        update
-        for update in evidence_updates
-        if update == total_updates - 1
-        or (
-            update > 0
-            and profile.phase_for_update(update - 1, total_updates).name
-            != profile.phase_for_update(update, total_updates).name
-        )
+    density_cycle_update_sequence = _density_cycle_update_indices(
+        profile, total_updates, len(train_indices)
+    )
+    density_cycle_indices = {
+        update: cycle for cycle, update in enumerate(density_cycle_update_sequence)
     }
+    density_cycle_updates = set(density_cycle_update_sequence)
     validated_target_indices: set[int] = set()
     validate_surface = True
     event_interval = max(1, total_updates // 100)
@@ -1123,8 +1359,9 @@ def execute_training(
             background,
             geometry_moments=True,
         )
+        training_target = target_cache.get(camera_index)
         result = profile.evaluate(
-            target_cache.get(camera_index),
+            training_target,
             _render_moments(rendered),
             surface_cache.get(model, metadata),
             _attribution(rendered),
@@ -1145,21 +1382,59 @@ def execute_training(
         result.total_loss.backward()
         if collect_evidence:
             evidence_accumulator.add(result, camera_index)
+            demand_accumulator.add(
+                training_target,
+                result.evidence,
+                dataset.cameras[camera_index],
+                dataset.surface_query,
+                camera_index,
+            )
         model.optimizer.step()
         model.optimizer.zero_grad(set_to_none=True)
 
         final_update = update + 1 == total_updates
         density_update = update in density_cycle_updates
         if density_update:
+            surface_demands = demand_accumulator.finish_cycle()
+            actionable_demands = tuple(
+                demand
+                for demand in surface_demands
+                if demand.persistence_cycles >= 2
+                and any(
+                    sample.support_count > 0
+                    and sample.value >= 0.05
+                    for _, sample in demand.channels
+                )
+            )
+            if density.policy_id == DENSITY_POLICY and not actionable_demands:
+                writer.emit(
+                    "density",
+                    {
+                        "cycle": density_cycle_indices[update] + 1,
+                        "phase": result.phase.name,
+                        "active_before": len(metadata),
+                        "active_after": len(metadata),
+                        "peak": len(metadata),
+                        "ordinary_mutations": 0,
+                        "mandatory_mutations": 0,
+                        "saturation": False,
+                        "skipped": "no_actionable_surface_demand",
+                    },
+                )
+                evidence_accumulator.clear()
+                density_update = False
+            else:
+                surface_demands = actionable_demands
+        if density_update:
             density_started = time.perf_counter()
             snapshot = snapshot_from_gaussian_model(
-                model, metadata, cycle=result.phase.index
+                model, metadata, cycle=density_cycle_indices[update]
             )
             snapshot_finished = time.perf_counter()
             aggregated_evidence = evidence_accumulator.aggregate(metadata)
             aggregate_finished = time.perf_counter()
             window = density.prepared_evidence_window(
-                snapshot, aggregated_evidence, ()
+                snapshot, aggregated_evidence, surface_demands
             )
             window_finished = time.perf_counter()
             plan = density.plan(

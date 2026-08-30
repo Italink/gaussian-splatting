@@ -8,6 +8,7 @@ import numpy as np
 try:
     import torch
 
+    import gosmos_trainer.training as training_module
     from gosmos_trainer.contract import SUPERVISION_PROFILE
     from gosmos_trainer.supervision import load_supervision_profile
     from gosmos_trainer.training import (
@@ -84,19 +85,86 @@ def _evidence_result(visibility, contribution, footprint, pressure, value):
 
 @unittest.skipUnless(torch is not None, "PyTorch required")
 class TrainingHotPathTests(unittest.TestCase):
-    def test_density_evidence_is_only_collected_for_cycle_tail_views(self):
+    def test_density_evidence_covers_complete_joint_allocation_epochs(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
-        updates = _density_evidence_update_indices(profile, 7000, 12)
+        updates = _density_evidence_update_indices(profile, 7000, 96)
 
-        self.assertEqual(24, len(updates))
-        self.assertEqual(tuple(range(1389, 1401)), updates[:12])
-        self.assertEqual(tuple(range(5589, 5601)), updates[12:24])
+        self.assertEqual(tuple(range(1400, 5528)), updates)
+        self.assertEqual(43, len(updates) // 96)
+        self.assertNotIn(1399, updates)
+        self.assertNotIn(5528, updates)
         self.assertNotIn(6999, updates)
 
     def test_density_never_mutates_after_the_final_optimization_step(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
 
         self.assertEqual((1,), _density_evidence_update_indices(profile, 3, 1))
+
+    def test_persistent_exact_pixel_residual_becomes_surface_demand(self):
+        accumulator = training_module._SurfaceDemandAccumulator(
+            torch, max_per_view=1, nms_radius=0, barycentric_bins=256
+        )
+        height = 3
+        width = 4
+        coverage = torch.zeros((1, height, width), dtype=torch.float32)
+        coverage[0, 1, 2] = 1.0
+        color = torch.zeros((3, height, width), dtype=torch.float32)
+        color[:, 1, 2] = torch.tensor([0.2, 0.4, 0.6])
+        inverse_depth = torch.zeros((1, height, width), dtype=torch.float32)
+        inverse_depth[0, 1, 2] = 0.5
+        target = SimpleNamespace(
+            color=color,
+            coverage=coverage,
+            inverse_depth=inverse_depth,
+        )
+        residual = torch.zeros((1, height, width), dtype=torch.float32)
+        residual[0, 1, 2] = 0.2
+        evidence = SimpleNamespace(
+            pixel_channels=(
+                SimpleNamespace(
+                    name="rgb_l1",
+                    values=residual,
+                    valid=coverage > 0.0,
+                ),
+            )
+        )
+        camera = SimpleNamespace(
+            fx=2.0,
+            fy=2.0,
+            cx=2.0,
+            cy=1.5,
+            rotation_rows=np.eye(3, dtype=np.float64),
+            translation=np.zeros(3, dtype=np.float64),
+        )
+
+        class _SurfaceQuery:
+            @staticmethod
+            def nearest(point):
+                return SimpleNamespace(
+                    closest_point=np.asarray(point, dtype=np.float64),
+                    reference_normal=np.array([0.0, 0.0, 1.0]),
+                    triangle_index=7,
+                    barycentric=np.array([0.25, 0.25, 0.5]),
+                    material_index=3,
+                )
+
+        for camera_index in (0, 1):
+            accumulator.add(target, evidence, camera, _SurfaceQuery(), camera_index)
+        first = accumulator.finish_cycle()
+        for camera_index in (0, 1):
+            accumulator.add(target, evidence, camera, _SurfaceQuery(), camera_index)
+        second = accumulator.finish_cycle()
+
+        self.assertEqual(1, len(first))
+        self.assertEqual(1, first[0].persistence_cycles)
+        self.assertEqual(1, len(second))
+        self.assertEqual(2, second[0].persistence_cycles)
+        self.assertEqual((0.5, 0.0, 2.0), second[0].source.position)
+        np.testing.assert_allclose(
+            (0.2, 0.4, 0.6), second[0].source.base_color, atol=1.0e-7
+        )
+        self.assertEqual(3, second[0].source.material_index)
+        self.assertAlmostEqual(0.2, second[0].channel("rgb").value)
 
     def test_target_cache_decodes_each_training_view_once(self):
         dataset = _Dataset()

@@ -136,6 +136,19 @@ def apply_plan_to_gaussian_model(
     if not plan.operations and final_ids == current_ids:
         return metadata
     old_index = {item.stable_id: index for index, item in enumerate(metadata)}
+    previous_indices = torch.tensor(
+        [old_index.get(item.metadata.stable_id, -1) for item in final],
+        device=model.get_xyz.device,
+        dtype=torch.int64,
+    )
+    retained_final_indices = (previous_indices >= 0).nonzero().flatten()
+    retained_old_indices = previous_indices.index_select(
+        0, retained_final_indices
+    )
+    new_final_indices = (previous_indices < 0).nonzero().flatten()
+    new_gaussians = tuple(
+        final[index] for index in new_final_indices.detach().cpu().tolist()
+    )
 
     groups = {group.get("name"): group for group in model.optimizer.param_groups}
     if set(groups) != set(_GROUP_ATTRIBUTES) or any(
@@ -149,22 +162,34 @@ def apply_plan_to_gaussian_model(
     for name in _GROUP_ATTRIBUTES:
         group = groups[name]
         old_parameter = group["params"][0]
-        rows = []
-        for gaussian in final:
-            previous = old_index.get(gaussian.metadata.stable_id)
-            if previous is None:
-                rows.append(_parameter_row(name, gaussian, old_parameter))
-            else:
-                rows.append(old_parameter.detach()[previous : previous + 1].clone())
-        values = torch.cat(rows, dim=0) if rows else old_parameter.detach()[:0].clone()
+        values = torch.empty(
+            (len(final), *old_parameter.shape[1:]),
+            device=old_parameter.device,
+            dtype=old_parameter.dtype,
+        )
+        if retained_final_indices.numel() > 0:
+            values.index_copy_(
+                0,
+                retained_final_indices,
+                old_parameter.detach().index_select(0, retained_old_indices),
+            )
+        if new_final_indices.numel() > 0:
+            new_rows = torch.cat(
+                tuple(
+                    _parameter_row(name, gaussian, old_parameter)
+                    for gaussian in new_gaussians
+                ),
+                dim=0,
+            )
+            values.index_copy_(0, new_final_indices, new_rows)
         candidate = nn.Parameter(values.contiguous().requires_grad_(True))
         candidates[name] = candidate
         candidate_states[name] = _migrate_optimizer_state(
             model.optimizer.state.get(old_parameter),
             old_parameter,
             candidate,
-            final,
-            old_index,
+            retained_final_indices,
+            retained_old_indices,
         )
 
     old_parameters = {
@@ -258,8 +283,8 @@ def _migrate_optimizer_state(
     state: dict[str, Any] | None,
     old_parameter: Tensor,
     new_parameter: Tensor,
-    final: tuple[GaussianState, ...],
-    old_index: dict[str, int],
+    retained_final_indices: Tensor,
+    retained_old_indices: Tensor,
 ) -> dict[str, Any] | None:
     if state is None:
         return None
@@ -267,10 +292,12 @@ def _migrate_optimizer_state(
     for key, value in state.items():
         if isinstance(value, Tensor) and value.shape == old_parameter.shape:
             result = torch.zeros_like(new_parameter)
-            for new_index, gaussian in enumerate(final):
-                previous = old_index.get(gaussian.metadata.stable_id)
-                if previous is not None:
-                    result[new_index] = value[previous]
+            if retained_final_indices.numel() > 0:
+                result.index_copy_(
+                    0,
+                    retained_final_indices,
+                    value.index_select(0, retained_old_indices),
+                )
             migrated[key] = result
         elif isinstance(value, Tensor):
             migrated[key] = value.clone()
