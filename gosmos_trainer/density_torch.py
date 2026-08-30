@@ -9,7 +9,10 @@ import torch
 from torch import Tensor, nn
 
 from .density import (
+    COMPACT_MUTATION_PLAN_SCHEMA,
     MUTATION_PLAN_SCHEMA,
+    SPLIT,
+    CompactMutationPlan,
     DensityContractError,
     GaussianMetadata,
     GaussianSnapshot,
@@ -231,6 +234,146 @@ def apply_plan_to_gaussian_model(
             setattr(model, name, value)
         raise
     return tuple(item.metadata for item in final)
+
+
+def apply_compact_plan_to_gaussian_model(
+    model: Any,
+    metadata: tuple[GaussianMetadata, ...],
+    plan: CompactMutationPlan,
+    *,
+    commit_hook: Callable[[int, str], None] | None = None,
+) -> tuple[GaussianMetadata, ...]:
+    if plan.schema != COMPACT_MUTATION_PLAN_SCHEMA or model.optimizer is None:
+        raise DensityContractError(
+            "plan_invalid", "Compact Torch mutation apply is unavailable"
+        )
+    if len(metadata) != plan.active_before:
+        raise DensityContractError(
+            "plan_invalid", "Compact plan does not match Gaussian metadata"
+        )
+    if not plan.mutations:
+        if plan.active_after != len(metadata):
+            raise DensityContractError(
+                "plan_invalid", "Empty compact plan changes the active count"
+            )
+        return metadata
+
+    old_index = {item.stable_id: index for index, item in enumerate(metadata)}
+    removed_ids = {
+        mutation.parent_id for mutation in plan.mutations if mutation.kind == SPLIT
+    }
+    outputs = tuple(
+        output for mutation in plan.mutations for output in mutation.outputs
+    )
+    output_ids = [output.state.metadata.stable_id for output in outputs]
+    if (
+        any(mutation.parent_id not in old_index for mutation in plan.mutations)
+        or len(output_ids) != len(set(output_ids))
+        or set(output_ids) & (set(old_index) - removed_ids)
+    ):
+        raise DensityContractError(
+            "plan_invalid", "Compact mutation identities are inconsistent"
+        )
+    retained_old_values = [
+        index for index, item in enumerate(metadata) if item.stable_id not in removed_ids
+    ]
+    final_metadata = tuple(metadata[index] for index in retained_old_values) + tuple(
+        output.state.metadata for output in outputs
+    )
+    if (
+        len(final_metadata) != plan.active_after
+        or len(final_metadata) > plan.budget.target
+        or plan.peak_during_apply > plan.budget.peak
+    ):
+        raise DensityContractError(
+            "plan_invalid", "Compact mutation count violates the Budget Envelope"
+        )
+
+    device = model.get_xyz.device
+    retained_old_indices = torch.tensor(
+        retained_old_values, device=device, dtype=torch.int64
+    )
+    retained_final_indices = torch.arange(
+        len(retained_old_values), device=device, dtype=torch.int64
+    )
+    groups = {group.get("name"): group for group in model.optimizer.param_groups}
+    if set(groups) != set(_GROUP_ATTRIBUTES) or any(
+        len(group["params"]) != 1 for group in groups.values()
+    ):
+        raise DensityContractError(
+            "atomic_state_invalid", "Optimizer parameter groups are invalid"
+        )
+
+    candidates = {}
+    candidate_states = {}
+    inherited_groups = {"f_dc", "f_rest", "opacity"}
+    for name in _GROUP_ATTRIBUTES:
+        group = groups[name]
+        old_parameter = group["params"][0]
+        retained = old_parameter.detach().index_select(0, retained_old_indices)
+        new_rows = []
+        for output in outputs:
+            inherited_id = output.inherit_appearance_from
+            if name in inherited_groups and inherited_id is not None:
+                inherited_index = old_index.get(inherited_id)
+                if inherited_index is None:
+                    raise DensityContractError(
+                        "plan_invalid", "Compact appearance parent is missing"
+                    )
+                new_rows.append(
+                    old_parameter.detach()[inherited_index : inherited_index + 1]
+                )
+            else:
+                new_rows.append(_parameter_row(name, output.state, old_parameter))
+        values = torch.cat((retained, *new_rows), dim=0)
+        candidate = nn.Parameter(values.contiguous().requires_grad_(True))
+        candidates[name] = candidate
+        candidate_states[name] = _migrate_optimizer_state(
+            model.optimizer.state.get(old_parameter),
+            old_parameter,
+            candidate,
+            retained_final_indices,
+            retained_old_indices,
+        )
+
+    old_parameters = {
+        name: groups[name]["params"][0] for name in _GROUP_ATTRIBUTES
+    }
+    old_attributes = {
+        attribute: getattr(model, attribute)
+        for attribute in _GROUP_ATTRIBUTES.values()
+    }
+    old_optimizer_state = dict(model.optimizer.state)
+    old_auxiliary = {
+        name: getattr(model, name, None)
+        for name in ("max_radii2D", "xyz_gradient_accum", "denom", "tmp_radii")
+    }
+    try:
+        for index, (name, attribute) in enumerate(_GROUP_ATTRIBUTES.items()):
+            old_parameter = old_parameters[name]
+            model.optimizer.state.pop(old_parameter, None)
+            groups[name]["params"][0] = candidates[name]
+            if candidate_states[name] is not None:
+                model.optimizer.state[candidates[name]] = candidate_states[name]
+            setattr(model, attribute, candidates[name])
+            if commit_hook is not None:
+                commit_hook(index, name)
+        count = len(final_metadata)
+        dtype = candidates["xyz"].dtype
+        model.max_radii2D = torch.zeros(count, device=device, dtype=dtype)
+        model.xyz_gradient_accum = torch.zeros((count, 1), device=device, dtype=dtype)
+        model.denom = torch.zeros((count, 1), device=device, dtype=dtype)
+        model.tmp_radii = torch.zeros(count, device=device, dtype=dtype)
+    except Exception:
+        for name, attribute in _GROUP_ATTRIBUTES.items():
+            groups[name]["params"][0] = old_parameters[name]
+            setattr(model, attribute, old_attributes[attribute])
+        model.optimizer.state.clear()
+        model.optimizer.state.update(old_optimizer_state)
+        for name, value in old_auxiliary.items():
+            setattr(model, name, value)
+        raise
+    return final_metadata
 
 
 def _all_parameter_rows(

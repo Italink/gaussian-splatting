@@ -30,6 +30,7 @@ try:
     import torch
     from plyfile import PlyData
 
+    import gosmos_trainer.density_torch as density_torch_module
     from gosmos_trainer.density_torch import (
         apply_plan_to_gaussian_model,
         install_initial_snapshot,
@@ -183,6 +184,88 @@ class DensityTorchIntegrationTests(unittest.TestCase):
         restored = snapshot_from_gaussian_model(model, final_metadata, cycle=4)
         self.assertEqual(
             final_ids, [item.metadata.stable_id for item in restored.gaussians]
+        )
+
+    def test_compact_growth_apply_inherits_parent_appearance_and_zeros_new_moments(self):
+        snapshot, _ = _snapshot_and_plan()
+        policy = load_density_policy(DENSITY_POLICY)
+        observations = []
+        for gaussian in snapshot.gaussians:
+            for view_id, stratum in (
+                ("view-a", "global"),
+                ("view-b", "silhouette"),
+                ("view-c", "global"),
+            ):
+                observations.append(
+                    GaussianObservation(
+                        view_id=view_id,
+                        stratum=stratum,
+                        stable_id=gaussian.metadata.stable_id,
+                        visible=True,
+                        contribution=1.0,
+                        projected_footprint=1.0,
+                        hard_shell_eligible=True,
+                        invalid=False,
+                        redundant=False,
+                        free_space_cycles=0,
+                        hard_shell_cycles=0,
+                        low_utility_cycles=0,
+                        channels=_channels(),
+                    )
+                )
+        demand = SurfaceDemand(
+            CandidateSource(
+                source_id="compact-demand",
+                position=(0.005, 0.0, 0.0),
+                normal=(0.0, 0.0, 1.0),
+                tangent=(1.0, 0.0, 0.0),
+                base_color=(1.0, 0.0, 0.0),
+                material_index=0,
+                priority=1.0,
+                valid=True,
+                local_spacing_meters=0.005,
+            ),
+            persistence_cycles=3,
+            channels=_channels(**{CHANNEL_RGB: 1.0}),
+        )
+        window = policy.evidence_window(snapshot, tuple(observations), (demand,))
+        aggregated = policy.aggregate_evidence(snapshot, window)
+        compact = policy.plan_compact_growth(
+            tuple(item.metadata for item in snapshot.gaussians),
+            aggregated,
+            (demand,),
+            DensityPhase(JOINT_ALLOCATION, True, True),
+            BudgetEnvelope(3, 4),
+            cycle=snapshot.cycle,
+        )
+        model, metadata = self._model(snapshot)
+        parent_id = compact.mutations[0].parent_id
+        parent_index = next(
+            index for index, item in enumerate(metadata) if item.stable_id == parent_id
+        )
+        parent_dc = model._features_dc[parent_index].detach().clone()
+        parent_rest = model._features_rest[parent_index].detach().clone()
+        parent_opacity = model._opacity[parent_index].detach().clone()
+
+        final_metadata = density_torch_module.apply_compact_plan_to_gaussian_model(
+            model, metadata, compact
+        )
+
+        output_id = compact.mutations[0].outputs[0].state.metadata.stable_id
+        output_index = next(
+            index
+            for index, item in enumerate(final_metadata)
+            if item.stable_id == output_id
+        )
+        torch.testing.assert_close(model._features_dc[output_index], parent_dc)
+        torch.testing.assert_close(model._features_rest[output_index], parent_rest)
+        torch.testing.assert_close(model._opacity[output_index], parent_opacity)
+        torch.testing.assert_close(
+            model._xyz[output_index], torch.tensor([0.005, 0.0, 0.0], device="cuda")
+        )
+        torch.testing.assert_close(
+            model.optimizer.state[model._xyz]["exp_avg"][output_index],
+            torch.zeros(3, device="cuda"),
         )
 
     def test_commit_failure_restores_parameters_optimizer_and_auxiliary_state(self):

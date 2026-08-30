@@ -14,6 +14,7 @@ from .dataset import CandidatePool
 
 DENSITY_POLICY_SCHEMA = "gosmos-density-policy/v1"
 MUTATION_PLAN_SCHEMA = "gosmos-mutation-plan/v1"
+COMPACT_MUTATION_PLAN_SCHEMA = "gosmos-compact-mutation-plan/v1"
 DENSITY_CHECKPOINT_SCHEMA = "gosmos-density-checkpoint/v1"
 
 KEEP = "keep"
@@ -325,6 +326,38 @@ class MutationPlan:
 
 
 @dataclass(frozen=True)
+class CompactMutationOutput:
+    state: GaussianState
+    inherit_appearance_from: str | None
+
+
+@dataclass(frozen=True)
+class CompactSurfaceMutation:
+    kind: str
+    reason: str
+    parent_id: str
+    outputs: tuple[CompactMutationOutput, ...]
+
+
+@dataclass(frozen=True)
+class CompactMutationPlan:
+    schema: str
+    policy_id: str
+    policy_fingerprint: str
+    environment_fingerprint: str
+    input_fingerprint: str
+    cycle: int
+    phase: str
+    budget: BudgetEnvelope
+    active_before: int
+    active_after: int
+    peak_during_apply: int
+    mutations: tuple[CompactSurfaceMutation, ...]
+    diagnostics: MutationDiagnostics
+    plan_sha256: str
+
+
+@dataclass(frozen=True)
 class OptimizerMoments:
     exp_avg: np.ndarray
     exp_avg_sq: np.ndarray
@@ -604,6 +637,139 @@ def candidate_sources_from_pool(
     return tuple(sorted(sources, key=lambda item: item.source_id))
 
 
+class _AnchorSpatialIndex:
+    def __init__(
+        self,
+        metadata: tuple[GaussianMetadata, ...],
+        search_radius: float,
+    ):
+        self._metadata = metadata
+        self._search_radius = search_radius
+        self._cell_size = max(search_radius * 0.25, 1.0e-6)
+        self._max_ring = max(1, int(math.ceil(search_radius / self._cell_size)))
+        self._buckets: dict[tuple[int, int, int], list[int]] = {}
+        for index, item in enumerate(metadata):
+            cell = self._cell(item.anchor.position)
+            self._buckets.setdefault(cell, []).append(index)
+
+    def _cell(
+        self, position: tuple[float, float, float]
+    ) -> tuple[int, int, int]:
+        return tuple(
+            int(math.floor(float(value) / self._cell_size)) for value in position
+        )
+
+    def nearest(
+        self,
+        position: tuple[float, float, float],
+        excluded_ids: set[str],
+    ) -> int | None:
+        point = np.asarray(position, dtype=np.float64)
+        base = self._cell(position)
+        best_index = None
+        best_distance = math.inf
+        for ring in range(self._max_ring + 1):
+            for offset_x in range(-ring, ring + 1):
+                for offset_y in range(-ring, ring + 1):
+                    for offset_z in range(-ring, ring + 1):
+                        if max(abs(offset_x), abs(offset_y), abs(offset_z)) != ring:
+                            continue
+                        cell = (
+                            base[0] + offset_x,
+                            base[1] + offset_y,
+                            base[2] + offset_z,
+                        )
+                        for index in self._buckets.get(cell, ()):
+                            item = self._metadata[index]
+                            if item.stable_id in excluded_ids:
+                                continue
+                            distance = float(
+                                np.linalg.norm(
+                                    point
+                                    - np.asarray(item.anchor.position, dtype=np.float64)
+                                )
+                            )
+                            if distance > self._search_radius:
+                                continue
+                            if best_index is None or (
+                                distance,
+                                item.stable_id,
+                            ) < (
+                                best_distance,
+                                self._metadata[best_index].stable_id,
+                            ):
+                                best_index = index
+                                best_distance = distance
+            if best_index is not None:
+                minimum_outside_distance = min(
+                    min(
+                        point[axis]
+                        - (base[axis] - ring) * self._cell_size,
+                        (base[axis] + ring + 1) * self._cell_size - point[axis],
+                    )
+                    for axis in range(3)
+                )
+                if best_distance <= minimum_outside_distance:
+                    break
+        return best_index
+
+
+def _compact_density_input_fingerprint(
+    policy_fingerprint: str,
+    environment_fingerprint: str,
+    metadata: tuple[GaussianMetadata, ...],
+    aggregated: tuple[AggregatedGaussianEvidence, ...],
+    demands: tuple[SurfaceDemand, ...],
+    phase: DensityPhase,
+    budget: BudgetEnvelope,
+    cycle: int,
+) -> str:
+    digest = hashlib.sha256()
+    for value in (
+        "gosmos-compact-density-input/v1",
+        policy_fingerprint,
+        environment_fingerprint,
+        str(cycle),
+        phase.name,
+        str(int(phase.allows_net_densification)),
+        str(int(phase.allows_budget_neutral_reallocation)),
+        str(budget.target),
+        str(budget.peak),
+    ):
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\0")
+    for item in metadata:
+        for value in (
+            item.stable_id,
+            item.anchor.source_id,
+            str(item.anchor.material_index),
+            format(item.priority, ".17g"),
+            *(format(component, ".17g") for component in item.anchor.position),
+        ):
+            digest.update(value.encode("utf-8"))
+            digest.update(b"\0")
+    for item in sorted(aggregated, key=lambda value: value.stable_id):
+        for value in (
+            item.stable_id,
+            str(item.view_count),
+            *item.strata,
+            format(item.projected_footprint, ".17g"),
+        ):
+            digest.update(value.encode("utf-8"))
+            digest.update(b"\0")
+    digest.update(
+        _canonical_json(
+            [
+                asdict(item)
+                for item in sorted(
+                    demands, key=lambda value: value.source.source_id
+                )
+            ]
+        ).encode("utf-8")
+    )
+    return digest.hexdigest().upper()
+
+
 class SourceAwareDensityPolicy:
     def __init__(self, definition: DensityPolicyDefinition):
         self._definition = definition
@@ -753,6 +919,226 @@ class SourceAwareDensityPolicy:
                 )
             )
         return tuple(result)
+
+    def plan_compact_growth(
+        self,
+        metadata: tuple[GaussianMetadata, ...],
+        aggregated: tuple[AggregatedGaussianEvidence, ...],
+        demands: tuple[SurfaceDemand, ...],
+        phase: DensityPhase,
+        budget: BudgetEnvelope,
+        *,
+        cycle: int,
+        environment_fingerprint: str = "0" * 64,
+    ) -> CompactMutationPlan:
+        _validate_budget(budget)
+        _validate_fingerprint(environment_fingerprint, "environment_fingerprint")
+        if isinstance(cycle, bool) or not isinstance(cycle, int) or cycle < 0:
+            raise DensityContractError("invalid_input", "Density cycle is invalid")
+        expected_phase_flags = {
+            GEOMETRY_BOOTSTRAP: (False, False),
+            JOINT_ALLOCATION: (True, True),
+            SURFACE_REFINEMENT: (False, True),
+        }
+        if expected_phase_flags.get(phase.name) != (
+            phase.allows_net_densification,
+            phase.allows_budget_neutral_reallocation,
+        ):
+            raise DensityContractError(
+                "phase_invalid", "Density phase permissions do not match the profile"
+            )
+        stable_ids = [item.stable_id for item in metadata]
+        evidence_ids = [item.stable_id for item in aggregated]
+        if (
+            not metadata
+            or len(stable_ids) != len(set(stable_ids))
+            or len(evidence_ids) != len(set(evidence_ids))
+            or set(evidence_ids) != set(stable_ids)
+        ):
+            raise DensityContractError(
+                "evidence_invalid",
+                "Compact evidence must contain every Gaussian exactly once",
+            )
+        if len(metadata) > budget.target or len(metadata) > budget.peak:
+            raise DensityContractError(
+                "target_budget_violation",
+                "Compact density input exceeds the Budget Envelope",
+            )
+
+        aggregated_by_id = {item.stable_id: item for item in aggregated}
+        evidence_ready = all(
+            item.view_count >= self._definition.minimum_views
+            and len(item.strata) >= self._definition.minimum_strata
+            for item in aggregated
+        )
+        ordinary_cap = max(
+            1,
+            (
+                len(metadata) * self._definition.mutation_rate_numerator
+                + self._definition.mutation_rate_denominator
+                - 1
+            )
+            // self._definition.mutation_rate_denominator,
+        )
+        valid_demands = [item for item in demands if self._demand_valid(item)]
+        valid_demands.sort(key=self._demand_sort_key)
+        fulfilled_sources = {item.anchor.source_id for item in metadata}
+        search_radius = float(self._definition.clone_radius_meters)
+        spatial_index = _AnchorSpatialIndex(metadata, search_radius)
+        excluded_parent_ids: set[str] = set()
+        mutations = []
+        unmet = []
+        available_growth = max(0, budget.target - len(metadata))
+
+        for demand in valid_demands:
+            if demand.source.source_id in fulfilled_sources:
+                continue
+            if (
+                not evidence_ready
+                or not phase.allows_net_densification
+                or len(mutations) >= ordinary_cap
+                or available_growth <= 0
+            ):
+                unmet.append(demand.source.source_id)
+                continue
+            parent_index = spatial_index.nearest(
+                demand.source.position, excluded_parent_ids
+            )
+            if parent_index is None:
+                unmet.append(demand.source.source_id)
+                continue
+            parent = metadata[parent_index]
+            parent_evidence = aggregated_by_id[parent.stable_id]
+            split = parent_evidence.projected_footprint >= float(
+                self._definition.split_footprint_threshold
+            )
+            if split:
+                inherited_source = CandidateSource(
+                    source_id=parent.anchor.source_id,
+                    position=parent.anchor.position,
+                    normal=parent.anchor.normal,
+                    tangent=None,
+                    base_color=demand.source.base_color,
+                    material_index=parent.anchor.material_index,
+                    priority=parent.priority,
+                    valid=True,
+                    local_spacing_meters=demand.source.local_spacing_meters,
+                )
+                output_states = (
+                    self._new_gaussian(
+                        inherited_source,
+                        cycle + 1,
+                        SPLIT,
+                        (parent.stable_id,),
+                        inherited=None,
+                        inherited_priority=parent.priority,
+                        max_sh_degree=3,
+                        ordinal=0,
+                    ),
+                    self._new_gaussian(
+                        demand.source,
+                        cycle + 1,
+                        SPLIT,
+                        (parent.stable_id,),
+                        inherited=None,
+                        inherited_priority=parent.priority,
+                        max_sh_degree=3,
+                        ordinal=1,
+                    ),
+                )
+                kind = SPLIT
+                reason = "projected_footprint:surface_demand"
+                excluded_parent_ids.add(parent.stable_id)
+            else:
+                output_states = (
+                    self._new_gaussian(
+                        demand.source,
+                        cycle + 1,
+                        CLONE,
+                        (parent.stable_id,),
+                        inherited=None,
+                        inherited_priority=parent.priority,
+                        max_sh_degree=3,
+                    ),
+                )
+                kind = CLONE
+                reason = "nearby_surface_demand"
+            mutations.append(
+                CompactSurfaceMutation(
+                    kind=kind,
+                    reason=reason,
+                    parent_id=parent.stable_id,
+                    outputs=tuple(
+                        CompactMutationOutput(
+                            state=state,
+                            inherit_appearance_from=parent.stable_id,
+                        )
+                        for state in output_states
+                    ),
+                )
+            )
+            available_growth -= 1
+            fulfilled_sources.add(demand.source.source_id)
+
+        active_after = len(metadata) + len(mutations)
+        peak = max(len(metadata), active_after)
+        if active_after > budget.target or peak > budget.peak:
+            raise DensityContractError(
+                "target_budget_violation",
+                "Compact density plan exceeds the Budget Envelope",
+            )
+        reason_counts: dict[str, int] = {}
+        for mutation in mutations:
+            reason_counts[mutation.reason] = reason_counts.get(mutation.reason, 0) + 1
+        diagnostics = MutationDiagnostics(
+            mutation_cap=ordinary_cap,
+            ordinary_mutations=len(mutations),
+            mandatory_mutations=0,
+            saturation=bool(unmet),
+            unmet_demand_ids=tuple(sorted(set(unmet))),
+            reason_counts=tuple(sorted(reason_counts.items())),
+        )
+        input_fingerprint = _compact_density_input_fingerprint(
+            self.fingerprint,
+            environment_fingerprint,
+            metadata,
+            aggregated,
+            demands,
+            phase,
+            budget,
+            cycle,
+        )
+        surface = {
+            "schema": COMPACT_MUTATION_PLAN_SCHEMA,
+            "policy_id": self.policy_id,
+            "policy_fingerprint": self.fingerprint,
+            "environment_fingerprint": environment_fingerprint,
+            "input_fingerprint": input_fingerprint,
+            "cycle": cycle,
+            "phase": phase.name,
+            "budget": asdict(budget),
+            "active_before": len(metadata),
+            "active_after": active_after,
+            "peak_during_apply": peak,
+            "mutations": [asdict(item) for item in mutations],
+            "diagnostics": asdict(diagnostics),
+        }
+        return CompactMutationPlan(
+            schema=COMPACT_MUTATION_PLAN_SCHEMA,
+            policy_id=self.policy_id,
+            policy_fingerprint=self.fingerprint,
+            environment_fingerprint=environment_fingerprint,
+            input_fingerprint=input_fingerprint,
+            cycle=cycle,
+            phase=phase.name,
+            budget=budget,
+            active_before=len(metadata),
+            active_after=active_after,
+            peak_during_apply=peak,
+            mutations=tuple(mutations),
+            diagnostics=diagnostics,
+            plan_sha256=_sha256(surface),
+        )
 
     def plan(
         self,

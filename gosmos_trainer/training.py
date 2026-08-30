@@ -1197,6 +1197,7 @@ def execute_training(
         from scene.gaussian_model import GaussianModel
 
         from .density_torch import (
+            apply_compact_plan_to_gaussian_model,
             apply_plan_to_gaussian_model,
             install_initial_snapshot,
             snapshot_from_gaussian_model,
@@ -1427,33 +1428,55 @@ def execute_training(
                 surface_demands = actionable_demands
         if density_update:
             density_started = time.perf_counter()
-            snapshot = snapshot_from_gaussian_model(
-                model, metadata, cycle=density_cycle_indices[update]
-            )
-            snapshot_finished = time.perf_counter()
             aggregated_evidence = evidence_accumulator.aggregate(metadata)
             aggregate_finished = time.perf_counter()
-            window = density.prepared_evidence_window(
-                snapshot, aggregated_evidence, surface_demands
-            )
-            window_finished = time.perf_counter()
-            plan = density.plan(
-                snapshot,
-                window,
-                phase_from_supervision(result.phase),
-                budget,
-                environment_fingerprint=document["trainer_fingerprint"][
-                    "capability_sha256"
-                ],
-                trusted_inputs=True,
-            )
-            plan_finished = time.perf_counter()
-            metadata = apply_plan_to_gaussian_model(
-                model, metadata, plan, trusted=True
-            )
+            if density.policy_id == DENSITY_POLICY:
+                plan = density.plan_compact_growth(
+                    metadata,
+                    aggregated_evidence,
+                    surface_demands,
+                    phase_from_supervision(result.phase),
+                    budget,
+                    cycle=density_cycle_indices[update],
+                    environment_fingerprint=document["trainer_fingerprint"][
+                        "capability_sha256"
+                    ],
+                )
+                plan_finished = time.perf_counter()
+                metadata = apply_compact_plan_to_gaussian_model(
+                    model, metadata, plan
+                )
+                snapshot_seconds = 0.0
+                window_seconds = 0.0
+            else:
+                snapshot = snapshot_from_gaussian_model(
+                    model, metadata, cycle=density_cycle_indices[update]
+                )
+                snapshot_finished = time.perf_counter()
+                window = density.prepared_evidence_window(
+                    snapshot, aggregated_evidence, surface_demands
+                )
+                window_finished = time.perf_counter()
+                plan = density.plan(
+                    snapshot,
+                    window,
+                    phase_from_supervision(result.phase),
+                    budget,
+                    environment_fingerprint=document["trainer_fingerprint"][
+                        "capability_sha256"
+                    ],
+                    trusted_inputs=True,
+                )
+                plan_finished = time.perf_counter()
+                metadata = apply_plan_to_gaussian_model(
+                    model, metadata, plan, trusted=True
+                )
+                snapshot_seconds = snapshot_finished - aggregate_finished
+                window_seconds = window_finished - snapshot_finished
             apply_finished = time.perf_counter()
-            surface_cache.invalidate()
-            validate_surface = True
+            if plan.active_after != plan.active_before:
+                surface_cache.invalidate()
+                validate_surface = True
             peak_gaussians = max(peak_gaussians, plan.peak_during_apply, len(metadata))
             if peak_gaussians > peak_budget or len(metadata) > target_budget:
                 raise TrainingError(
@@ -1471,9 +1494,9 @@ def execute_training(
                     "ordinary_mutations": plan.diagnostics.ordinary_mutations,
                     "mandatory_mutations": plan.diagnostics.mandatory_mutations,
                     "saturation": plan.diagnostics.saturation,
-                    "snapshot_seconds": snapshot_finished - density_started,
-                    "aggregate_seconds": aggregate_finished - snapshot_finished,
-                    "window_seconds": window_finished - aggregate_finished,
+                    "snapshot_seconds": snapshot_seconds,
+                    "aggregate_seconds": aggregate_finished - density_started,
+                    "window_seconds": window_seconds,
                     "plan_seconds": plan_finished - window_finished,
                     "apply_seconds": apply_finished - plan_finished,
                 },

@@ -335,6 +335,43 @@ class DensityPolicyTests(unittest.TestCase):
                 self.snapshot, aggregated[:-1], ()
             )
 
+    def test_compact_growth_plan_contains_only_selected_surface_mutations(self):
+        demand = SurfaceDemand(
+            _source("detail-demand", (0.005, 0.0, 0.0), priority=1.0),
+            persistence_cycles=3,
+            channels=_channels(**{CHANNEL_RGB: 1.0}),
+        )
+        aggregated = self.policy.aggregate_evidence(
+            self.snapshot,
+            _window(self.policy, self.snapshot, demands=(demand,)),
+        )
+        metadata = tuple(item.metadata for item in self.snapshot.gaussians)
+
+        first = self.policy.plan_compact_growth(
+            metadata,
+            aggregated,
+            (demand,),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+        second = self.policy.plan_compact_growth(
+            metadata,
+            tuple(reversed(aggregated)),
+            (demand,),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+
+        self.assertEqual(3, first.active_before)
+        self.assertEqual(4, first.active_after)
+        self.assertEqual(1, len(first.mutations))
+        self.assertEqual(CLONE, first.mutations[0].kind)
+        self.assertEqual(1, len(first.mutations[0].outputs))
+        self.assertFalse(hasattr(first, "final_gaussians"))
+        self.assertEqual(first, second)
+
     def test_black_and_weak_texture_are_not_pruned_by_rgb_or_opacity(self):
         overrides = {
             item.metadata.stable_id: {CHANNEL_RGB: 0.0, CHANNEL_PRESSURE: 0.0}
