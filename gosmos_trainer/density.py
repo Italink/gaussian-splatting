@@ -259,6 +259,15 @@ class AggregatedGaussianEvidence:
 
 
 @dataclass(frozen=True)
+class CompactAggregatedEvidence:
+    view_count: int
+    strata: tuple[str, ...]
+    contribution: np.ndarray
+    projected_footprint: np.ndarray
+    pressure: np.ndarray
+
+
+@dataclass(frozen=True)
 class PreparedDensityEvidenceWindow:
     fingerprint: str
     aggregated: tuple[AggregatedGaussianEvidence, ...]
@@ -329,6 +338,8 @@ class MutationPlan:
 class CompactMutationOutput:
     state: GaussianState
     inherit_appearance_from: str | None
+    inherit_geometry_from: str | None = None
+    geometry_scale_divisor: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -718,7 +729,7 @@ def _compact_density_input_fingerprint(
     policy_fingerprint: str,
     environment_fingerprint: str,
     metadata: tuple[GaussianMetadata, ...],
-    aggregated: tuple[AggregatedGaussianEvidence, ...],
+    aggregated: CompactAggregatedEvidence,
     demands: tuple[SurfaceDemand, ...],
     phase: DensityPhase,
     budget: BudgetEnvelope,
@@ -748,15 +759,17 @@ def _compact_density_input_fingerprint(
         ):
             digest.update(value.encode("utf-8"))
             digest.update(b"\0")
-    for item in sorted(aggregated, key=lambda value: value.stable_id):
-        for value in (
-            item.stable_id,
-            str(item.view_count),
-            *item.strata,
-            format(item.projected_footprint, ".17g"),
-        ):
-            digest.update(value.encode("utf-8"))
-            digest.update(b"\0")
+    digest.update(str(aggregated.view_count).encode("utf-8"))
+    digest.update(b"\0")
+    for stratum in aggregated.strata:
+        digest.update(stratum.encode("utf-8"))
+        digest.update(b"\0")
+    for values in (
+        aggregated.contribution,
+        aggregated.projected_footprint,
+        aggregated.pressure,
+    ):
+        digest.update(np.ascontiguousarray(values, dtype=np.float64).tobytes())
     digest.update(
         _canonical_json(
             [
@@ -768,6 +781,59 @@ def _compact_density_input_fingerprint(
         ).encode("utf-8")
     )
     return digest.hexdigest().upper()
+
+
+def _compact_aggregated_evidence(
+    metadata: tuple[GaussianMetadata, ...],
+    aggregated: CompactAggregatedEvidence
+    | tuple[AggregatedGaussianEvidence, ...],
+) -> CompactAggregatedEvidence:
+    if isinstance(aggregated, CompactAggregatedEvidence):
+        result = aggregated
+    else:
+        by_id = {item.stable_id: item for item in aggregated}
+        if len(by_id) != len(aggregated) or set(by_id) != {
+            item.stable_id for item in metadata
+        }:
+            raise DensityContractError(
+                "evidence_invalid",
+                "Compact evidence must contain every Gaussian exactly once",
+            )
+        ordered = tuple(by_id[item.stable_id] for item in metadata)
+        view_counts = {item.view_count for item in ordered}
+        strata = {item.strata for item in ordered}
+        if len(view_counts) != 1 or len(strata) != 1:
+            raise DensityContractError(
+                "evidence_invalid", "Compact evidence coverage is inconsistent"
+            )
+        result = CompactAggregatedEvidence(
+            view_count=next(iter(view_counts)),
+            strata=next(iter(strata)),
+            contribution=np.asarray(
+                [item.contribution for item in ordered], dtype=np.float64
+            ),
+            projected_footprint=np.asarray(
+                [item.projected_footprint for item in ordered], dtype=np.float64
+            ),
+            pressure=np.asarray(
+                [item.channel(CHANNEL_PRESSURE).value for item in ordered],
+                dtype=np.float64,
+            ),
+        )
+    count = len(metadata)
+    arrays = (result.contribution, result.projected_footprint, result.pressure)
+    if (
+        result.view_count < 1
+        or not result.strata
+        or any(value.shape != (count,) for value in arrays)
+        or any(not np.isfinite(value).all() for value in arrays)
+        or (result.projected_footprint < 0.0).any()
+        or (result.pressure < 0.0).any()
+    ):
+        raise DensityContractError(
+            "evidence_invalid", "Vectorized compact evidence is invalid"
+        )
+    return result
 
 
 class SourceAwareDensityPolicy:
@@ -923,7 +989,8 @@ class SourceAwareDensityPolicy:
     def plan_compact_growth(
         self,
         metadata: tuple[GaussianMetadata, ...],
-        aggregated: tuple[AggregatedGaussianEvidence, ...],
+        aggregated: CompactAggregatedEvidence
+        | tuple[AggregatedGaussianEvidence, ...],
         demands: tuple[SurfaceDemand, ...],
         phase: DensityPhase,
         budget: BudgetEnvelope,
@@ -948,16 +1015,10 @@ class SourceAwareDensityPolicy:
                 "phase_invalid", "Density phase permissions do not match the profile"
             )
         stable_ids = [item.stable_id for item in metadata]
-        evidence_ids = [item.stable_id for item in aggregated]
-        if (
-            not metadata
-            or len(stable_ids) != len(set(stable_ids))
-            or len(evidence_ids) != len(set(evidence_ids))
-            or set(evidence_ids) != set(stable_ids)
-        ):
+        if not metadata or len(stable_ids) != len(set(stable_ids)):
             raise DensityContractError(
                 "evidence_invalid",
-                "Compact evidence must contain every Gaussian exactly once",
+                "Compact metadata identities are invalid",
             )
         if len(metadata) > budget.target or len(metadata) > budget.peak:
             raise DensityContractError(
@@ -965,11 +1026,10 @@ class SourceAwareDensityPolicy:
                 "Compact density input exceeds the Budget Envelope",
             )
 
-        aggregated_by_id = {item.stable_id: item for item in aggregated}
-        evidence_ready = all(
-            item.view_count >= self._definition.minimum_views
-            and len(item.strata) >= self._definition.minimum_strata
-            for item in aggregated
+        compact = _compact_aggregated_evidence(metadata, aggregated)
+        evidence_ready = (
+            compact.view_count >= self._definition.minimum_views
+            and len(compact.strata) >= self._definition.minimum_strata
         )
         ordinary_cap = max(
             1,
@@ -984,7 +1044,9 @@ class SourceAwareDensityPolicy:
         valid_demands.sort(key=self._demand_sort_key)
         fulfilled_sources = {item.anchor.source_id for item in metadata}
         search_radius = float(self._definition.clone_radius_meters)
-        spatial_index = _AnchorSpatialIndex(metadata, search_radius)
+        spatial_index = (
+            _AnchorSpatialIndex(metadata, search_radius) if valid_demands else None
+        )
         excluded_parent_ids: set[str] = set()
         mutations = []
         unmet = []
@@ -1008,8 +1070,7 @@ class SourceAwareDensityPolicy:
                 unmet.append(demand.source.source_id)
                 continue
             parent = metadata[parent_index]
-            parent_evidence = aggregated_by_id[parent.stable_id]
-            split = parent_evidence.projected_footprint >= float(
+            split = compact.projected_footprint[parent_index] >= float(
                 self._definition.split_footprint_threshold
             )
             if split:
@@ -1080,6 +1141,67 @@ class SourceAwareDensityPolicy:
             available_growth -= 1
             fulfilled_sources.add(demand.source.source_id)
 
+        if evidence_ready and phase.allows_net_densification and available_growth > 0:
+            gradient_indices = np.flatnonzero(
+                compact.pressure >= float(LEGACY_SCREEN_GRADIENT_THRESHOLD)
+            ).tolist()
+            gradient_indices.sort(
+                key=lambda index: (
+                    -float(compact.pressure[index]),
+                    -float(compact.projected_footprint[index]),
+                    metadata[index].stable_id,
+                )
+            )
+            refined_sources: set[str] = set()
+            for parent_index in gradient_indices:
+                if len(mutations) >= ordinary_cap or available_growth <= 0:
+                    break
+                parent = metadata[parent_index]
+                if (
+                    parent.stable_id in excluded_parent_ids
+                    or parent.anchor.source_id in refined_sources
+                ):
+                    continue
+                source = CandidateSource(
+                    source_id=parent.anchor.source_id,
+                    position=parent.anchor.position,
+                    normal=parent.anchor.normal,
+                    tangent=None,
+                    base_color=(0.0, 0.0, 0.0),
+                    material_index=parent.anchor.material_index,
+                    priority=parent.priority,
+                    valid=True,
+                    local_spacing_meters=1.0e-6,
+                )
+                state = self._new_gaussian(
+                    source,
+                    cycle + 1,
+                    CLONE,
+                    (parent.stable_id,),
+                    inherited=None,
+                    inherited_priority=parent.priority,
+                    max_sh_degree=3,
+                )
+                mutations.append(
+                    CompactSurfaceMutation(
+                        kind=CLONE,
+                        reason="screen_gradient:surface_anchored_refinement",
+                        parent_id=parent.stable_id,
+                        outputs=(
+                            CompactMutationOutput(
+                                state=state,
+                                inherit_appearance_from=parent.stable_id,
+                                inherit_geometry_from=parent.stable_id,
+                                geometry_scale_divisor=float(
+                                    LEGACY_SPLIT_SCALE_DIVISOR
+                                ),
+                            ),
+                        ),
+                    )
+                )
+                available_growth -= 1
+                refined_sources.add(parent.anchor.source_id)
+
         active_after = len(metadata) + len(mutations)
         peak = max(len(metadata), active_after)
         if active_after > budget.target or peak > budget.peak:
@@ -1102,7 +1224,7 @@ class SourceAwareDensityPolicy:
             self.fingerprint,
             environment_fingerprint,
             metadata,
-            aggregated,
+            compact,
             demands,
             phase,
             budget,

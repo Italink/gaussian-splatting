@@ -268,6 +268,71 @@ class DensityTorchIntegrationTests(unittest.TestCase):
             torch.zeros(3, device="cuda"),
         )
 
+    def test_compact_gradient_refinement_inherits_geometry_with_smaller_scale(self):
+        snapshot, _ = _snapshot_and_plan()
+        policy = load_density_policy(DENSITY_POLICY)
+        parent = snapshot.gaussians[0]
+        observations = []
+        for gaussian in snapshot.gaussians:
+            pressure = 0.001 if gaussian.metadata.stable_id == parent.metadata.stable_id else 0.0
+            for view_id, stratum in (
+                ("view-a", "global"),
+                ("view-b", "silhouette"),
+                ("view-c", "global"),
+            ):
+                observations.append(
+                    GaussianObservation(
+                        view_id=view_id,
+                        stratum=stratum,
+                        stable_id=gaussian.metadata.stable_id,
+                        visible=True,
+                        contribution=1.0,
+                        projected_footprint=32.0,
+                        hard_shell_eligible=True,
+                        invalid=False,
+                        redundant=False,
+                        free_space_cycles=0,
+                        hard_shell_cycles=0,
+                        low_utility_cycles=0,
+                        channels=_channels(**{CHANNEL_PRESSURE: pressure}),
+                    )
+                )
+        window = policy.evidence_window(snapshot, tuple(observations), ())
+        compact = policy.plan_compact_growth(
+            tuple(item.metadata for item in snapshot.gaussians),
+            policy.aggregate_evidence(snapshot, window),
+            (),
+            DensityPhase(JOINT_ALLOCATION, True, True),
+            BudgetEnvelope(3, 4),
+            cycle=snapshot.cycle,
+        )
+        model, metadata = self._model(snapshot)
+        parent_index = next(
+            index for index, item in enumerate(metadata) if item.stable_id == parent.metadata.stable_id
+        )
+        parent_xyz = model._xyz[parent_index].detach().clone()
+        parent_scaling = model._scaling[parent_index].detach().clone()
+        parent_rotation = model._rotation[parent_index].detach().clone()
+
+        final_metadata = density_torch_module.apply_compact_plan_to_gaussian_model(
+            model, metadata, compact
+        )
+
+        output_id = compact.mutations[0].outputs[0].state.metadata.stable_id
+        output_index = next(
+            index for index, item in enumerate(final_metadata) if item.stable_id == output_id
+        )
+        torch.testing.assert_close(model._xyz[output_index], parent_xyz)
+        torch.testing.assert_close(model._rotation[output_index], parent_rotation)
+        torch.testing.assert_close(
+            model._scaling[output_index],
+            parent_scaling - np.log(1.6),
+        )
+        torch.testing.assert_close(
+            model.optimizer.state[model._scaling]["exp_avg"][output_index],
+            torch.zeros(3, device="cuda"),
+        )
+
     def test_commit_failure_restores_parameters_optimizer_and_auxiliary_state(self):
         snapshot, plan = _snapshot_and_plan()
         model, metadata = self._model(snapshot)

@@ -31,6 +31,7 @@ from .density import (
     AggregatedGaussianEvidence,
     BudgetEnvelope,
     CandidateSource,
+    CompactAggregatedEvidence,
     GaussianMetadata,
     GaussianObservation,
     SignalSample,
@@ -539,6 +540,37 @@ def _density_evidence_update_indices(
     return tuple(evidence_updates)
 
 
+def _density_demand_update_indices(
+    profile: ExactGeometrySupervisionProfile,
+    total_updates: int,
+    train_view_count: int,
+    *,
+    max_views_per_cycle: int = 8,
+) -> tuple[int, ...]:
+    if max_views_per_cycle < 2:
+        raise TrainingError(
+            "training_plan_invalid", "Surface demand sampling requires two views"
+        )
+    cycle_updates = _density_cycle_update_indices(
+        profile, total_updates, train_view_count
+    )
+    sample_count = min(train_view_count, max_views_per_cycle)
+    result = []
+    previous_cycle = -1
+    for cycle_update in cycle_updates:
+        start = max(previous_cycle + 1, cycle_update - train_view_count + 1)
+        count = cycle_update - start + 1
+        if count <= sample_count:
+            result.extend(range(start, cycle_update + 1))
+        else:
+            result.extend(
+                start + index * (count - 1) // (sample_count - 1)
+                for index in range(sample_count)
+            )
+        previous_cycle = cycle_update
+    return tuple(result)
+
+
 def _density_stage_timings(
     *,
     density_started: float,
@@ -940,9 +972,10 @@ class _DensityEvidenceAccumulator:
         surface_distance = self._torch.stack(
             [record["surface_distance"] for record in self._records]
         ).mean(dim=0)
-        pressure = self._torch.stack(
-            [record["pressure"] for record in self._records]
-        ).mean(dim=0)
+        pressure = (
+            self._torch.stack([record["pressure"] for record in self._records])
+            * visible_weights
+        ).sum(dim=0) / visible_count
         hard_shell = self._torch.stack(
             [record["hard_shell_eligible"] for record in self._records]
         ).all(dim=0)
@@ -1005,6 +1038,57 @@ class _DensityEvidenceAccumulator:
                 )
             )
         return tuple(result)
+
+    def aggregate_compact(
+        self, metadata: tuple[GaussianMetadata, ...]
+    ) -> CompactAggregatedEvidence:
+        if not self._records:
+            raise TrainingError(
+                "density_evidence_missing", "Density cycle has no evidence"
+            )
+        count = len(metadata)
+        for record in self._records:
+            if record["visibility"].shape != (count,):
+                raise TrainingError(
+                    "density_state_invalid", "Density evidence row count changed"
+                )
+        visibility = self._torch.stack(
+            [record["visibility"] for record in self._records]
+        )
+        visible_weights = visibility.to(self._records[0]["contribution"].dtype)
+        visible_count = visible_weights.sum(dim=0).clamp_min(1.0)
+        contribution = (
+            self._torch.stack(
+                [record["contribution"] for record in self._records]
+            )
+            * visible_weights
+        ).sum(dim=0) / visible_count
+        footprint = (
+            self._torch.stack(
+                [record["projected_footprint"] for record in self._records]
+            )
+            * visible_weights
+        ).sum(dim=0) / visible_count
+        pressure = (
+            self._torch.stack([record["pressure"] for record in self._records])
+            * visible_weights
+        ).sum(dim=0) / visible_count
+        compact = (
+            self._torch.stack((contribution, footprint, pressure), dim=1)
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float64, copy=False)
+        )
+        return CompactAggregatedEvidence(
+            view_count=len(self._records),
+            strata=tuple(
+                sorted({record["stratum"] for record in self._records})
+            ),
+            contribution=compact[:, 0],
+            projected_footprint=compact[:, 1],
+            pressure=compact[:, 2],
+        )
 
     def clear(self) -> None:
         self._records.clear()
@@ -1344,6 +1428,9 @@ def execute_training(
     evidence_updates = set(
         _density_evidence_update_indices(profile, total_updates, len(train_indices))
     )
+    demand_updates = set(
+        _density_demand_update_indices(profile, total_updates, len(train_indices))
+    )
     density_cycle_update_sequence = _density_cycle_update_indices(
         profile, total_updates, len(train_indices)
     )
@@ -1402,6 +1489,7 @@ def execute_training(
         result.total_loss.backward()
         if collect_evidence:
             evidence_accumulator.add(result, camera_index)
+        if update in demand_updates:
             demand_accumulator.add(
                 training_target,
                 result.evidence,
@@ -1426,28 +1514,14 @@ def execute_training(
                     for _, sample in demand.channels
                 )
             )
-            if density.policy_id == DENSITY_POLICY and not actionable_demands:
-                writer.emit(
-                    "density",
-                    {
-                        "cycle": density_cycle_indices[update] + 1,
-                        "phase": result.phase.name,
-                        "active_before": len(metadata),
-                        "active_after": len(metadata),
-                        "peak": len(metadata),
-                        "ordinary_mutations": 0,
-                        "mandatory_mutations": 0,
-                        "saturation": False,
-                        "skipped": "no_actionable_surface_demand",
-                    },
-                )
-                evidence_accumulator.clear()
-                density_update = False
-            else:
-                surface_demands = actionable_demands
+            surface_demands = actionable_demands
         if density_update:
             density_started = time.perf_counter()
-            aggregated_evidence = evidence_accumulator.aggregate(metadata)
+            aggregated_evidence = (
+                evidence_accumulator.aggregate_compact(metadata)
+                if density.policy_id == DENSITY_POLICY
+                else evidence_accumulator.aggregate(metadata)
+            )
             aggregate_finished = time.perf_counter()
             if density.policy_id == DENSITY_POLICY:
                 planning_started = aggregate_finished

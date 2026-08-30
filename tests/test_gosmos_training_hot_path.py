@@ -15,6 +15,7 @@ try:
         _DensityEvidenceAccumulator,
         _SurfaceBatchCache,
         _TrainingTargetCache,
+        _density_demand_update_indices,
         _density_evidence_update_indices,
     )
 except (ImportError, OSError):
@@ -115,6 +116,19 @@ class TrainingHotPathTests(unittest.TestCase):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
 
         self.assertEqual((1,), _density_evidence_update_indices(profile, 3, 1))
+
+    def test_surface_demand_queries_use_stratified_cycle_subsets(self):
+        profile = load_supervision_profile(SUPERVISION_PROFILE)
+        updates = _density_demand_update_indices(
+            profile, 7000, 96, max_views_per_cycle=8
+        )
+
+        self.assertEqual(43 * 8, len(updates))
+        self.assertEqual((1400, 1413, 1427, 1440, 1454, 1467, 1481, 1495), updates[:8])
+        self.assertEqual(
+            tuple(value + 96 for value in updates[:8]), updates[8:16]
+        )
+        self.assertNotIn(5528, updates)
 
     def test_persistent_exact_pixel_residual_becomes_surface_demand(self):
         accumulator = training_module._SurfaceDemandAccumulator(
@@ -253,6 +267,12 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertAlmostEqual(
             0.3, compact[0].channel("optimization_pressure").value
         )
+
+        vectorized = accumulator.aggregate_compact(metadata)
+        self.assertEqual(2, vectorized.view_count)
+        self.assertEqual(("global", "silhouette"), vectorized.strata)
+        np.testing.assert_allclose((0.3, 0.8), vectorized.pressure, atol=1.0e-7)
+        np.testing.assert_allclose((6.0, 10.0), vectorized.projected_footprint, atol=1.0e-7)
 
 
 if __name__ == "__main__":

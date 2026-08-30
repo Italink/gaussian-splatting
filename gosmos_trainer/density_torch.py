@@ -270,6 +270,11 @@ def apply_compact_plan_to_gaussian_model(
         any(mutation.parent_id not in old_index for mutation in plan.mutations)
         or len(output_ids) != len(set(output_ids))
         or set(output_ids) & (set(old_index) - removed_ids)
+        or any(
+            not math.isfinite(output.geometry_scale_divisor)
+            or output.geometry_scale_divisor < 1.0
+            for output in outputs
+        )
     ):
         raise DensityContractError(
             "plan_invalid", "Compact mutation identities are inconsistent"
@@ -306,23 +311,31 @@ def apply_compact_plan_to_gaussian_model(
 
     candidates = {}
     candidate_states = {}
-    inherited_groups = {"f_dc", "f_rest", "opacity"}
+    appearance_groups = {"f_dc", "f_rest", "opacity"}
+    geometry_groups = {"xyz", "scaling", "rotation"}
     for name in _GROUP_ATTRIBUTES:
         group = groups[name]
         old_parameter = group["params"][0]
         retained = old_parameter.detach().index_select(0, retained_old_indices)
         new_rows = []
         for output in outputs:
-            inherited_id = output.inherit_appearance_from
-            if name in inherited_groups and inherited_id is not None:
+            inherited_id = (
+                output.inherit_appearance_from
+                if name in appearance_groups
+                else output.inherit_geometry_from
+                if name in geometry_groups
+                else None
+            )
+            if inherited_id is not None:
                 inherited_index = old_index.get(inherited_id)
                 if inherited_index is None:
                     raise DensityContractError(
-                        "plan_invalid", "Compact appearance parent is missing"
+                        "plan_invalid", "Compact inheritance parent is missing"
                     )
-                new_rows.append(
-                    old_parameter.detach()[inherited_index : inherited_index + 1]
-                )
+                inherited = old_parameter.detach()[inherited_index : inherited_index + 1]
+                if name == "scaling" and output.geometry_scale_divisor != 1.0:
+                    inherited = inherited - math.log(output.geometry_scale_divisor)
+                new_rows.append(inherited)
             else:
                 new_rows.append(_parameter_row(name, output.state, old_parameter))
         values = torch.cat((retained, *new_rows), dim=0)
