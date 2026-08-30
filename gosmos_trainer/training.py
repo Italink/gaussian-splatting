@@ -498,11 +498,9 @@ def _density_evidence_update_indices(
     previous_phase = profile.phase_for_update(0, total_updates).name
     for update in range(1, total_updates):
         phase = profile.phase_for_update(update, total_updates).name
-        if phase != previous_phase:
+        if phase != previous_phase and update < total_updates - 1:
             cycle_updates.append(update)
         previous_phase = phase
-    if not cycle_updates or cycle_updates[-1] != total_updates - 1:
-        cycle_updates.append(total_updates - 1)
 
     evidence_updates = []
     previous_cycle = -1

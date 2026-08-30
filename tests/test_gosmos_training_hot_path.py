@@ -88,10 +88,15 @@ class TrainingHotPathTests(unittest.TestCase):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
         updates = _density_evidence_update_indices(profile, 7000, 12)
 
-        self.assertEqual(36, len(updates))
+        self.assertEqual(24, len(updates))
         self.assertEqual(tuple(range(1389, 1401)), updates[:12])
         self.assertEqual(tuple(range(5589, 5601)), updates[12:24])
-        self.assertEqual(tuple(range(6988, 7000)), updates[24:])
+        self.assertNotIn(6999, updates)
+
+    def test_density_never_mutates_after_the_final_optimization_step(self):
+        profile = load_supervision_profile(SUPERVISION_PROFILE)
+
+        self.assertEqual((1,), _density_evidence_update_indices(profile, 3, 1))
 
     def test_target_cache_decodes_each_training_view_once(self):
         dataset = _Dataset()
