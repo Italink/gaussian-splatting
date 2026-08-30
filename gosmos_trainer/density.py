@@ -1332,10 +1332,24 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
         input_ids = set(mutable)
         operations: list[MutationOperation] = []
         mutated_parents: set[str] = set()
-        donor_ids: set[str] = set()
         proposal_count = 0
         can_mutate = phase.allows_budget_neutral_reallocation
         protected = {item.stable_id for item in eligible[:ordinary_cap]}
+        donor_candidates = (
+            sorted(
+                (
+                    item
+                    for stable_id, item in mutable.items()
+                    if stable_id in input_ids and stable_id not in protected
+                ),
+                key=lambda item: self._legacy_donor_key(
+                    item, aggregated.get(item.metadata.stable_id)
+                ),
+            )
+            if can_mutate
+            else []
+        )
+        donor_cursor = 0
 
         for evidence in eligible[:ordinary_cap] if can_mutate else ():
             parent_id = evidence.stable_id
@@ -1348,26 +1362,12 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
             required_growth = 1
             donor_id = None
             if len(mutable) + required_growth > budget.target:
-                donor_candidates = [
-                    item
-                    for stable_id, item in mutable.items()
-                    if stable_id in input_ids
-                    and stable_id != parent_id
-                    and stable_id not in protected
-                    and stable_id not in donor_ids
-                    and stable_id not in mutated_parents
-                ]
-                if not donor_candidates:
+                if donor_cursor >= len(donor_candidates):
                     continue
-                donor = min(
-                    donor_candidates,
-                    key=lambda item: self._legacy_donor_key(
-                        item, aggregated.get(item.metadata.stable_id)
-                    ),
-                )
+                donor = donor_candidates[donor_cursor]
+                donor_cursor += 1
                 donor_id = donor.metadata.stable_id
                 mutable.pop(donor_id)
-                donor_ids.add(donor_id)
                 operations.append(
                     MutationOperation(
                         kind=PRUNE,

@@ -1,6 +1,7 @@
 import json
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -840,6 +841,38 @@ class ControlledLegacyDensityTests(unittest.TestCase):
 
         self.assertEqual(count, len(final))
         self.assertEqual(2, plan.diagnostics.ordinary_mutations)
+
+    def test_donor_ranking_is_computed_once_per_candidate(self):
+        count = 100
+        candidates = CandidatePool(
+            np.array([[index * 0.01, 0.0, 0.0] for index in range(count)]),
+            np.array([[0.0, 0.0, 1.0]] * count),
+            np.array([[64, 64, 64]] * count, dtype=np.uint8),
+            np.zeros(count, dtype=np.int64),
+            np.full(count, 0.5),
+        )
+        snapshot = _mature(
+            self.policy.initialize(candidates, BudgetEnvelope(count, count + 10))
+        )
+        overrides = {
+            item.metadata.stable_id: {CHANNEL_PRESSURE: 1.0}
+            for item in snapshot.gaussians
+        }
+
+        with patch.object(
+            self.policy,
+            "_legacy_donor_key",
+            wraps=self.policy._legacy_donor_key,
+        ) as donor_key:
+            plan = self.policy.plan(
+                snapshot,
+                _window(self.policy, snapshot, overrides),
+                _joint(),
+                BudgetEnvelope(count, count + 10),
+            )
+
+        self.assertEqual(10, plan.diagnostics.ordinary_mutations)
+        self.assertEqual(count - 10, donor_key.call_count)
 
 
 class DensityCheckpointAndAtomicApplyTests(unittest.TestCase):
