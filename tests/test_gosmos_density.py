@@ -4,7 +4,11 @@ from dataclasses import replace
 
 import numpy as np
 
-from gosmos_trainer.contract import DENSITY_POLICY, SUPERVISION_PROFILE
+from gosmos_trainer.contract import (
+    DENSITY_POLICY,
+    LEGACY_DENSITY_POLICY,
+    SUPERVISION_PROFILE,
+)
 from gosmos_trainer.dataset import CandidatePool
 from gosmos_trainer.density import (
     CHANNEL_COVERAGE,
@@ -699,6 +703,85 @@ class DensityPolicyTests(unittest.TestCase):
             environment_fingerprint="1" * 64,
         )
         self.assertNotEqual(first.to_bytes(), different_environment.to_bytes())
+
+
+class ControlledLegacyDensityTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = load_density_policy(LEGACY_DENSITY_POLICY)
+        self.snapshot = _mature(
+            self.policy.initialize(_candidate_pool(), BudgetEnvelope(3, 4))
+        )
+
+    def test_initial_candidate_admission_matches_source_aware_policy(self):
+        source_aware = load_density_policy(DENSITY_POLICY).initialize(
+            _candidate_pool(), BudgetEnvelope(3, 4)
+        )
+        source_trainables = {
+            item.metadata.anchor.source_id: item.trainable
+            for item in source_aware.gaussians
+        }
+        legacy_trainables = {
+            item.metadata.anchor.source_id: item.trainable
+            for item in self.snapshot.gaussians
+        }
+        self.assertEqual(source_trainables, legacy_trainables)
+        self.assertNotEqual(DENSITY_POLICY, self.policy.policy_id)
+        self.assertEqual(64, len(self.policy.fingerprint))
+
+    def test_gradient_only_reallocation_is_deterministic_and_budget_bounded(self):
+        highest = self.snapshot.gaussians[0].metadata.stable_id
+        overrides = {
+            item.metadata.stable_id: {
+                CHANNEL_PRESSURE: 1.0 if item.metadata.stable_id == highest else 0.0
+            }
+            for item in self.snapshot.gaussians
+        }
+        first = self.policy.plan(
+            self.snapshot,
+            _window(self.policy, self.snapshot, overrides),
+            _joint(),
+            BudgetEnvelope(3, 4),
+        )
+        second = self.policy.plan(
+            self.snapshot,
+            _window(self.policy, self.snapshot, overrides, reverse=True),
+            _joint(),
+            BudgetEnvelope(3, 4),
+        )
+        self.assertEqual(first.to_bytes(), second.to_bytes())
+        self.assertEqual((3, 3), (first.active_after, first.peak_during_apply))
+        self.assertEqual(1, first.diagnostics.ordinary_mutations)
+        self.assertTrue(any(item.kind == CLONE for item in first.operations))
+        self.assertTrue(any(item.kind == PRUNE for item in first.operations))
+
+    def test_bootstrap_and_subthreshold_pressure_do_not_mutate(self):
+        overrides = {
+            item.metadata.stable_id: {CHANNEL_PRESSURE: 0.0001}
+            for item in self.snapshot.gaussians
+        }
+        window = _window(self.policy, self.snapshot, overrides)
+        for phase in (_bootstrap(), _joint()):
+            plan = self.policy.plan(
+                self.snapshot, window, phase, BudgetEnvelope(3, 4)
+            )
+            self.assertEqual(0, plan.diagnostics.ordinary_mutations)
+            self.assertEqual({"keep"}, {item.kind for item in plan.operations})
+
+    def test_large_footprint_uses_legacy_split_without_exceeding_budget(self):
+        highest = self.snapshot.gaussians[0].metadata.stable_id
+        overrides = {
+            highest: {CHANNEL_PRESSURE: 1.0, "footprint": 20.0},
+        }
+        plan = self.policy.plan(
+            self.snapshot,
+            _window(self.policy, self.snapshot, overrides),
+            _joint(),
+            BudgetEnvelope(3, 4),
+        )
+        split = next(item for item in plan.operations if item.kind == SPLIT)
+        self.assertEqual((highest,), split.source_ids)
+        self.assertEqual(2, len(split.output_ids))
+        self.assertEqual((3, 3), (plan.active_after, plan.peak_during_apply))
 
 
 class DensityCheckpointAndAtomicApplyTests(unittest.TestCase):

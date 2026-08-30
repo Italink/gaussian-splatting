@@ -8,6 +8,7 @@ try:
     from gosmos_trainer.contract import (
         DATASET_SCHEMA,
         RASTERIZER_CONTRACT,
+        RGB_ONLY_SUPERVISION_PROFILE,
         SUPERVISION_PROFILE,
     )
     from gosmos_trainer.supervision import (
@@ -109,6 +110,69 @@ def _evaluate(target, render, surface, attribution, *, extent=1.0, update=50):
 
 @unittest.skipUnless(torch is not None, "PyTorch required")
 class ExactGeometrySupervisionTests(unittest.TestCase):
+    def test_rgb_only_control_keeps_schedule_but_removes_geometry_pressure(self):
+        exact = load_supervision_profile(SUPERVISION_PROFILE)
+        rgb_only = load_supervision_profile(RGB_ONLY_SUPERVISION_PROFILE)
+        self.assertNotEqual(
+            exact.fingerprint(1.0, 100), rgb_only.fingerprint(1.0, 100)
+        )
+        exact_phase = exact.phase_for_update(50, 100)
+        rgb_phase = rgb_only.phase_for_update(50, 100)
+        self.assertEqual(
+            (
+                exact_phase.name,
+                exact_phase.start_update,
+                exact_phase.end_update,
+                exact_phase.allows_net_densification,
+                exact_phase.allows_budget_neutral_reallocation,
+            ),
+            (
+                rgb_phase.name,
+                rgb_phase.start_update,
+                rgb_phase.end_update,
+                rgb_phase.allows_net_densification,
+                rgb_phase.allows_budget_neutral_reallocation,
+            ),
+        )
+        self.assertGreater(rgb_phase.weight(TERM_RGB_L1), 0.0)
+        self.assertGreater(rgb_phase.weight(TERM_RGB_DSSIM), 0.0)
+        self.assertTrue(
+            all(
+                rgb_phase.weight(term) == 0.0
+                for term in set(ALL_TERMS) - {TERM_RGB_L1, TERM_RGB_DSSIM}
+            )
+        )
+
+        target, render, surface, attribution = _fixture()
+        target = replace(
+            target,
+            color=_image(0.75, 3),
+            coverage=_image(0.25, 1),
+            inverse_depth=_image(0.25, 1),
+        )
+        result = rgb_only.evaluate(
+            target,
+            render,
+            surface,
+            attribution,
+            update=50,
+            total_updates=100,
+            asset_extent_meters=1.0,
+        )
+        expected = (
+            result.diagnostic(TERM_RGB_L1).weighted_value
+            + result.diagnostic(TERM_RGB_DSSIM).weighted_value
+        )
+        self.assertAlmostEqual(expected.item(), result.total_loss.item(), places=6)
+        self.assertEqual(
+            [TERM_RGB_L1],
+            [channel.name for channel in result.evidence.pixel_channels],
+        )
+        self.assertTrue(result.evidence.gaussian.hard_shell_eligible.all().item())
+        self.assertTrue(
+            (result.evidence.gaussian.surface_distance_meters == 0.0).all().item()
+        )
+
     def test_profile_input_is_strict_and_never_clamped(self):
         for invalid in (0.49, 2.01, float("nan"), True, "1.0"):
             with (

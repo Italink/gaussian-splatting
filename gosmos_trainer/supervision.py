@@ -4,14 +4,19 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .contract import DATASET_SCHEMA, RASTERIZER_CONTRACT, SUPERVISION_PROFILE
+from .contract import (
+    DATASET_SCHEMA,
+    RASTERIZER_CONTRACT,
+    RGB_ONLY_SUPERVISION_PROFILE,
+    SUPERVISION_PROFILE,
+)
 
 PROFILE_SCHEMA = "gosmos-supervision-profile/v1"
 PROFILE_FINGERPRINT_SCHEMA = "gosmos-supervision-fingerprint/v1"
@@ -73,6 +78,8 @@ class ProfileDefinition:
     required_dataset: str
     required_rasterizer: str
     required_features: tuple[str, ...]
+    evidence_terms: tuple[str, ...]
+    hard_shell_evidence: bool
     phases: tuple[PhaseDefinition, ...]
     coverage_epsilon: str
     core_coverage: str
@@ -243,6 +250,17 @@ _DRAFT_DEFINITION = ProfileDefinition(
         "typed_density_evidence",
         "dual_band_surface_shell",
     ),
+    evidence_terms=(
+        TERM_RGB_L1,
+        TERM_COVERAGE,
+        TERM_FREE_SPACE,
+        TERM_DEPTH_MOMENT,
+        TERM_DEPTH_CONDITIONAL,
+        TERM_RAY_CONCENTRATION,
+        TERM_NORMAL_MOMENT,
+        TERM_NORMAL_DIRECTION,
+    ),
+    hard_shell_evidence=True,
     phases=(
         PhaseDefinition(
             name=GEOMETRY_BOOTSTRAP,
@@ -324,6 +342,26 @@ _DRAFT_DEFINITION = ProfileDefinition(
     thickness_extent_ratio="0.001",
     thickness_floor_meters="0.0001",
     thickness_ceiling_meters="0.005",
+)
+
+
+def _rgb_only_phase(definition: PhaseDefinition) -> PhaseDefinition:
+    weights = dict(definition.weights)
+    return replace(
+        definition,
+        weights=tuple(
+            (term, weights[term] if term in {TERM_RGB_L1, TERM_RGB_DSSIM} else "0.0")
+            for term in ALL_TERMS
+        ),
+    )
+
+
+_RGB_ONLY_DEFINITION = replace(
+    _DRAFT_DEFINITION,
+    profile_id=RGB_ONLY_SUPERVISION_PROFILE,
+    evidence_terms=(TERM_RGB_L1,),
+    hard_shell_evidence=False,
+    phases=tuple(_rgb_only_phase(phase) for phase in _DRAFT_DEFINITION.phases),
 )
 
 
@@ -949,16 +987,7 @@ class ExactGeometrySupervisionProfile:
         diagnostics = []
         total_loss = render.color.sum() * 0.0 + surface.centers.sum() * 0.0
         evidence_channels = []
-        evidence_names = {
-            TERM_RGB_L1,
-            TERM_COVERAGE,
-            TERM_FREE_SPACE,
-            TERM_DEPTH_MOMENT,
-            TERM_DEPTH_CONDITIONAL,
-            TERM_RAY_CONCENTRATION,
-            TERM_NORMAL_MOMENT,
-            TERM_NORMAL_DIRECTION,
-        }
+        evidence_names = set(self._definition.evidence_terms)
         for term in ALL_TERMS:
             value, support = _masked_mean(loss_maps[term], masks[term])
             weight = phase.weight(term)
@@ -992,10 +1021,24 @@ class ExactGeometrySupervisionProfile:
             means2d=attribution.means2d,
             hard_shell_eligible=(
                 surface.valid & (surface_distance.detach() <= bands.hard_meters)
+                if self._definition.hard_shell_evidence
+                else torch.ones_like(surface.valid)
             ),
-            surface_distance_meters=surface_distance.detach(),
-            axis_error=axis_error.detach(),
-            normal_thickness_ratio=thickness_ratio.detach(),
+            surface_distance_meters=(
+                surface_distance.detach()
+                if self._definition.hard_shell_evidence
+                else torch.zeros_like(surface_distance)
+            ),
+            axis_error=(
+                axis_error.detach()
+                if self._definition.hard_shell_evidence
+                else torch.zeros_like(axis_error)
+            ),
+            normal_thickness_ratio=(
+                thickness_ratio.detach()
+                if self._definition.hard_shell_evidence
+                else torch.zeros_like(thickness_ratio)
+            ),
         )
         evidence = DensityEvidence(tuple(evidence_channels), gaussian_evidence)
         return SupervisionResult(
@@ -1012,7 +1055,11 @@ def load_supervision_profile(
     profile_id: str,
     surface_shell_tolerance_multiplier: float = 1.0,
 ) -> ExactGeometrySupervisionProfile:
-    if profile_id != SUPERVISION_PROFILE:
+    definitions = {
+        SUPERVISION_PROFILE: _DRAFT_DEFINITION,
+        RGB_ONLY_SUPERVISION_PROFILE: _RGB_ONLY_DEFINITION,
+    }
+    if profile_id not in definitions:
         raise SupervisionContractError(
             "unknown_profile", f"Unsupported supervision profile: {profile_id}"
         )
@@ -1028,4 +1075,4 @@ def load_supervision_profile(
             "profile_invalid",
             "surface_shell_tolerance_multiplier must be within [0.5, 2.0]",
         )
-    return ExactGeometrySupervisionProfile(_DRAFT_DEFINITION, multiplier)
+    return ExactGeometrySupervisionProfile(definitions[profile_id], multiplier)

@@ -11,11 +11,11 @@ from .contract import (
     CAPABILITIES_SCHEMA,
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
-    DENSITY_POLICY,
+    DENSITY_POLICIES,
     OUTPUT_PROFILE,
     RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
-    SUPERVISION_PROFILE,
+    SUPERVISION_PROFILES,
     sha256_json,
 )
 
@@ -151,8 +151,8 @@ def build_capabilities(
         "requests": [REQUEST_SCHEMA],
         "datasets": [DATASET_SCHEMA],
         "rasterizers": [RASTERIZER_CONTRACT],
-        "supervision_profiles": [SUPERVISION_PROFILE],
-        "density_policies": [DENSITY_POLICY],
+        "supervision_profiles": list(SUPERVISION_PROFILES),
+        "density_policies": list(DENSITY_POLICIES),
         "output_profiles": [OUTPUT_PROFILE],
         "checkpoints": [CHECKPOINT_SCHEMA],
     }
@@ -174,6 +174,7 @@ def build_capabilities(
         "visible_multiview_appearance_initialization",
         "atomic_mutation_plan_v1",
         "process_resource_collector_v1",
+        "controlled_benchmark_variants_v1",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,

@@ -356,17 +356,24 @@ def _observations(
     footprint = gaussian.projected_footprint.cpu().numpy()
     hard_shell = gaussian.hard_shell_eligible.cpu().numpy()
     surface_distance = gaussian.surface_distance_meters.cpu().numpy()
+    evidence_terms = {channel.name for channel in result.evidence.pixel_channels}
+
+    def evidence_value(term: str) -> SignalSample:
+        if term not in evidence_terms:
+            return SignalSample(0.0, 0)
+        return _diagnostic_value(result, term)
+
     channels = (
-        ("rgb", _diagnostic_value(result, "rgb_l1")),
-        ("coverage", _diagnostic_value(result, "coverage")),
-        ("depth", _diagnostic_value(result, "depth_moment")),
-        ("normal", _diagnostic_value(result, "normal_moment")),
+        ("rgb", evidence_value("rgb_l1")),
+        ("coverage", evidence_value("coverage")),
+        ("depth", evidence_value("depth_moment")),
+        ("normal", evidence_value("normal_moment")),
     )
     observations = []
     for index, item in enumerate(metadata):
         row_channels = channels + (
             ("shell", SignalSample(float(surface_distance[index]), 1)),
-            ("free_space", _diagnostic_value(result, "free_space")),
+            ("free_space", evidence_value("free_space")),
             ("optimization_pressure", SignalSample(float(pressure[index]), 1)),
         )
         observations.append(
@@ -825,7 +832,9 @@ def execute_training(
         "request_sha256": document["request_sha256"],
         "dataset_sha256": dataset.dataset_sha256,
         "trainer_fingerprint": document["trainer_fingerprint"],
+        "supervision_profile": training["supervision_profile"],
         "supervision_fingerprint": profile_fingerprint,
+        "density_policy": training["density_policy"],
         "density_fingerprint": density.fingerprint,
         "output_profile": OUTPUT_PROFILE,
         "fixed_updates": total_updates,

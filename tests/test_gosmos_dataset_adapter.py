@@ -272,11 +272,17 @@ class DatasetAdapterTests(unittest.TestCase):
         )
         self.assertEqual([DATASET_SCHEMA], capabilities["contracts"]["datasets"])
         self.assertEqual(
-            ["gosmos-exact-geometry/draft-1"],
+            [
+                "gosmos-exact-geometry/draft-1",
+                "gosmos-rgb-only-controlled/draft-1",
+            ],
             capabilities["contracts"]["supervision_profiles"],
         )
         self.assertEqual(
-            ["gosmos-source-aware-density/draft-1"],
+            [
+                "gosmos-source-aware-density/draft-1",
+                "gosmos-legacy-density-controlled/draft-1",
+            ],
             capabilities["contracts"]["density_policies"],
         )
         self.assertEqual(
@@ -291,6 +297,7 @@ class DatasetAdapterTests(unittest.TestCase):
             "visible_multiview_appearance_initialization", capabilities["features"]
         )
         self.assertIn("atomic_mutation_plan_v1", capabilities["features"])
+        self.assertIn("controlled_benchmark_variants_v1", capabilities["features"])
 
     def test_cli_validates_native_dataset_and_never_falls_back_to_colmap(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

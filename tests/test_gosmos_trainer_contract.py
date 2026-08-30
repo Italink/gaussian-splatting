@@ -10,6 +10,8 @@ from gosmos_trainer.contract import (
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
     OUTPUT_PROFILE,
+    LEGACY_DENSITY_POLICY,
+    RGB_ONLY_SUPERVISION_PROFILE,
     REQUEST_SCHEMA,
     ContractError,
     request_sha256,
@@ -112,6 +114,15 @@ class TrainerRequestTests(unittest.TestCase):
         with self.assertRaises(ContractError) as raised:
             validate_request(make_request(), capabilities)
         self.assertEqual("unsupported_capability", raised.exception.code)
+
+    def test_only_sealed_benchmark_variant_combinations_are_accepted(self) -> None:
+        document = make_request()
+        document["training"]["supervision_profile"] = RGB_ONLY_SUPERVISION_PROFILE
+        document["training"]["density_policy"] = LEGACY_DENSITY_POLICY
+        document["request_sha256"] = request_sha256(document)
+        with self.assertRaises(ContractError) as raised:
+            validate_request(document)
+        self.assertEqual("unsupported_variant", raised.exception.code)
 
 
 class EventWriterTests(unittest.TestCase):

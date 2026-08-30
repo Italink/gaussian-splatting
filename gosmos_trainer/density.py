@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from .contract import DENSITY_POLICY, SUPERVISION_PROFILE
+from .contract import DENSITY_POLICY, LEGACY_DENSITY_POLICY, SUPERVISION_PROFILE
 from .dataset import CandidatePool
 
 DENSITY_POLICY_SCHEMA = "gosmos-density-policy/v1"
@@ -104,6 +104,15 @@ _DRAFT_DEFINITION = DensityPolicyDefinition(
         (CHANNEL_RGB, "0.05"),
     ),
 )
+
+_LEGACY_DEFINITION = replace(
+    _DRAFT_DEFINITION,
+    policy_id=LEGACY_DENSITY_POLICY,
+    lifecycle="controlled_baseline",
+)
+
+LEGACY_SCREEN_GRADIENT_THRESHOLD = "0.0002"
+LEGACY_SPLIT_SCALE_DIVISOR = "1.6"
 
 
 @dataclass(frozen=True)
@@ -431,6 +440,27 @@ def _quaternion_from_frame(
     if quaternion[0] < 0.0:
         quaternion = -quaternion
     return tuple(float(value) for value in quaternion)
+
+
+def _rotate_vector(
+    rotation_wxyz: tuple[float, float, float, float],
+    vector: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    quaternion = _finite_vector(rotation_wxyz, 4, "rotation_wxyz")
+    norm = float(np.linalg.norm(quaternion))
+    if norm <= 1.0e-12:
+        raise DensityContractError("invalid_input", "rotation_wxyz must be nonzero")
+    w, x, y, z = quaternion / norm
+    matrix = np.asarray(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+    result = matrix @ _finite_vector(vector, 3, "vector")
+    return tuple(float(value) for value in result)
 
 
 def _candidate_trainable(
@@ -1173,12 +1203,337 @@ class SourceAwareDensityPolicy:
         )
 
 
-def load_density_policy(policy_id: str) -> SourceAwareDensityPolicy:
-    if policy_id != DENSITY_POLICY:
-        raise DensityContractError(
-            "unknown_policy", f"Unsupported Density Policy: {policy_id}"
+class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
+    def __init__(self, definition: DensityPolicyDefinition):
+        super().__init__(definition)
+        self._fingerprint = _sha256(
+            {
+                "schema": "gosmos-controlled-legacy-density/v1",
+                "definition": asdict(definition),
+                "screen_gradient_threshold": LEGACY_SCREEN_GRADIENT_THRESHOLD,
+                "split_scale_divisor": LEGACY_SPLIT_SCALE_DIVISOR,
+                "budget_arbitration": "deterministic_low_pressure_donor",
+            }
         )
-    return SourceAwareDensityPolicy(_DRAFT_DEFINITION)
+
+    def plan(
+        self,
+        snapshot: GaussianSnapshot,
+        window: DensityEvidenceWindow,
+        phase: DensityPhase,
+        budget: BudgetEnvelope,
+        environment_fingerprint: str = "0" * 64,
+    ) -> MutationPlan:
+        _validate_budget(budget)
+        _validate_snapshot(snapshot)
+        _validate_fingerprint(environment_fingerprint, "environment_fingerprint")
+        expected_phase_flags = {
+            GEOMETRY_BOOTSTRAP: (False, False),
+            JOINT_ALLOCATION: (True, True),
+            SURFACE_REFINEMENT: (False, True),
+        }
+        expected = expected_phase_flags.get(phase.name)
+        if expected is None or expected != (
+            phase.allows_net_densification,
+            phase.allows_budget_neutral_reallocation,
+        ):
+            raise DensityContractError(
+                "phase_invalid", "Density phase permissions do not match the profile"
+            )
+        if window.fingerprint != self._evidence_fingerprint(snapshot, window):
+            raise DensityContractError(
+                "evidence_fingerprint_mismatch", "Density Evidence fingerprint mismatch"
+            )
+        if len(snapshot.gaussians) > budget.peak:
+            raise DensityContractError(
+                "peak_budget_violation", "Snapshot already exceeds peak budget"
+            )
+
+        aggregated = {
+            item.stable_id: item for item in self.aggregate_evidence(snapshot, window)
+        }
+        input_fingerprint = _sha256(
+            {
+                "schema": "gosmos-density-input/v1",
+                "policy_fingerprint": self.fingerprint,
+                "environment_fingerprint": environment_fingerprint,
+                "snapshot": [asdict(item) for item in snapshot.gaussians],
+                "evidence_fingerprint": window.fingerprint,
+                "phase": asdict(phase),
+                "budget": asdict(budget),
+            }
+        )
+        threshold = float(LEGACY_SCREEN_GRADIENT_THRESHOLD)
+        eligible = [
+            evidence
+            for evidence in aggregated.values()
+            if evidence.view_count > 0
+            and evidence.channel(CHANNEL_PRESSURE).support_count > 0
+            and evidence.channel(CHANNEL_PRESSURE).value >= threshold
+        ]
+        eligible.sort(
+            key=lambda item: (
+                -item.channel(CHANNEL_PRESSURE).value,
+                -item.projected_footprint,
+                item.stable_id,
+            )
+        )
+        ordinary_cap = max(
+            1,
+            (
+                len(snapshot.gaussians) * self._definition.mutation_rate_numerator
+                + self._definition.mutation_rate_denominator
+                - 1
+            )
+            // self._definition.mutation_rate_denominator,
+        )
+        mutable = snapshot.by_id()
+        operations: list[MutationOperation] = []
+        mutated_parents: set[str] = set()
+        donor_ids: set[str] = set()
+        proposal_count = 0
+        can_mutate = phase.allows_budget_neutral_reallocation
+        protected = {item.stable_id for item in eligible[:ordinary_cap]}
+
+        for evidence in eligible[:ordinary_cap] if can_mutate else ():
+            parent_id = evidence.stable_id
+            parent = mutable.get(parent_id)
+            if parent is None:
+                continue
+            split = evidence.projected_footprint >= float(
+                self._definition.split_footprint_threshold
+            )
+            required_growth = 1
+            donor_id = None
+            if len(mutable) + required_growth > budget.target:
+                donor_candidates = [
+                    item
+                    for stable_id, item in mutable.items()
+                    if stable_id != parent_id
+                    and stable_id not in protected
+                    and stable_id not in donor_ids
+                    and stable_id not in mutated_parents
+                ]
+                if not donor_candidates:
+                    continue
+                donor = min(
+                    donor_candidates,
+                    key=lambda item: self._legacy_donor_key(
+                        item, aggregated.get(item.metadata.stable_id)
+                    ),
+                )
+                donor_id = donor.metadata.stable_id
+                mutable.pop(donor_id)
+                donor_ids.add(donor_id)
+                operations.append(
+                    MutationOperation(
+                        kind=PRUNE,
+                        reason="legacy_budget_donor",
+                        source_ids=(donor_id,),
+                        output_ids=(),
+                        tier=4,
+                    )
+                )
+
+            children = self._legacy_children(
+                parent, snapshot.cycle + 1, split=split
+            )
+            if split:
+                mutable.pop(parent_id)
+                kind = SPLIT
+                reason = "legacy_screen_gradient_split"
+            else:
+                kind = CLONE
+                reason = "legacy_screen_gradient_clone"
+            for child in children:
+                mutable[child.metadata.stable_id] = child
+            operations.append(
+                MutationOperation(
+                    kind=kind,
+                    reason=reason,
+                    source_ids=(parent_id,),
+                    output_ids=tuple(child.metadata.stable_id for child in children),
+                    tier=3,
+                )
+            )
+            mutated_parents.add(parent_id)
+            proposal_count += 1
+
+        final_gaussians = tuple(
+            sorted(mutable.values(), key=lambda item: item.metadata.stable_id)
+        )
+        final_ids = {item.metadata.stable_id for item in final_gaussians}
+        output_ids = {
+            stable_id for operation in operations for stable_id in operation.output_ids
+        }
+        for stable_id in sorted(final_ids - output_ids - mutated_parents):
+            operations.append(
+                MutationOperation(
+                    kind=KEEP,
+                    reason="retained",
+                    source_ids=(stable_id,),
+                    output_ids=(stable_id,),
+                    tier=5,
+                )
+            )
+        operations.sort(
+            key=lambda operation: (
+                operation.tier,
+                MUTATION_KINDS.index(operation.kind),
+                operation.source_ids,
+                operation.output_ids,
+            )
+        )
+        if len(final_gaussians) > budget.target:
+            raise DensityContractError(
+                "target_budget_violation", "Mutation Plan exceeds target budget"
+            )
+        peak = max(len(snapshot.gaussians), len(final_gaussians))
+        if peak > budget.peak:
+            raise DensityContractError(
+                "peak_budget_violation", "Mutation Plan exceeds peak budget"
+            )
+        reason_counts: dict[str, int] = {}
+        for operation in operations:
+            reason_counts[operation.reason] = reason_counts.get(operation.reason, 0) + 1
+        unmet = (
+            tuple(
+                item.stable_id
+                for item in eligible[:ordinary_cap]
+                if item.stable_id not in mutated_parents
+            )
+            if can_mutate
+            else ()
+        )
+        diagnostics = MutationDiagnostics(
+            mutation_cap=ordinary_cap,
+            ordinary_mutations=proposal_count,
+            mandatory_mutations=0,
+            saturation=bool(unmet),
+            unmet_demand_ids=unmet,
+            reason_counts=tuple(sorted(reason_counts.items())),
+        )
+        surface = {
+            "schema": MUTATION_PLAN_SCHEMA,
+            "policy_id": self.policy_id,
+            "policy_fingerprint": self.fingerprint,
+            "environment_fingerprint": environment_fingerprint,
+            "input_fingerprint": input_fingerprint,
+            "cycle": snapshot.cycle,
+            "phase": phase.name,
+            "budget": asdict(budget),
+            "active_before": len(snapshot.gaussians),
+            "active_after": len(final_gaussians),
+            "peak_during_apply": peak,
+            "operations": [asdict(item) for item in operations],
+            "final_gaussians": [asdict(item) for item in final_gaussians],
+            "diagnostics": asdict(diagnostics),
+        }
+        return MutationPlan(
+            schema=MUTATION_PLAN_SCHEMA,
+            policy_id=self.policy_id,
+            policy_fingerprint=self.fingerprint,
+            environment_fingerprint=environment_fingerprint,
+            input_fingerprint=input_fingerprint,
+            cycle=snapshot.cycle,
+            phase=phase.name,
+            budget=budget,
+            active_before=len(snapshot.gaussians),
+            active_after=len(final_gaussians),
+            peak_during_apply=peak,
+            operations=tuple(operations),
+            final_gaussians=final_gaussians,
+            diagnostics=diagnostics,
+            plan_sha256=_sha256(surface),
+        )
+
+    @staticmethod
+    def _legacy_donor_key(
+        state: GaussianState, evidence: AggregatedGaussianEvidence | None
+    ) -> tuple[float, float, float, str]:
+        pressure = (
+            evidence.channel(CHANNEL_PRESSURE).value
+            if evidence is not None
+            and evidence.channel(CHANNEL_PRESSURE).support_count > 0
+            else -1.0
+        )
+        contribution = evidence.contribution if evidence is not None else 0.0
+        return (
+            pressure,
+            contribution,
+            state.trainable.opacity_logit,
+            state.metadata.stable_id,
+        )
+
+    def _legacy_children(
+        self, parent: GaussianState, cycle: int, *, split: bool
+    ) -> tuple[GaussianState, ...]:
+        if not split:
+            return (self._legacy_child(parent, cycle, 0),)
+        scale = tuple(
+            value / float(LEGACY_SPLIT_SCALE_DIVISOR)
+            for value in parent.trainable.scale
+        )
+        axis = max(range(3), key=lambda index: (parent.trainable.scale[index], -index))
+        offset = [0.0, 0.0, 0.0]
+        offset[axis] = parent.trainable.scale[axis] * 0.5
+        return (
+            self._legacy_child(parent, cycle, 0, scale=scale, local_offset=tuple(offset)),
+            self._legacy_child(
+                parent,
+                cycle,
+                1,
+                scale=scale,
+                local_offset=tuple(-value for value in offset),
+            ),
+        )
+
+    def _legacy_child(
+        self,
+        parent: GaussianState,
+        cycle: int,
+        ordinal: int,
+        *,
+        scale: tuple[float, float, float] | None = None,
+        local_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> GaussianState:
+        offset = _rotate_vector(parent.trainable.rotation_wxyz, local_offset)
+        position = tuple(
+            value + delta for value, delta in zip(parent.trainable.position, offset)
+        )
+        stable_id = _stable_id(
+            self.policy_id,
+            cycle,
+            "legacy_gradient",
+            parent.metadata.stable_id,
+            ordinal,
+        )
+        return replace(
+            parent,
+            trainable=replace(
+                parent.trainable,
+                position=position,
+                scale=scale if scale is not None else parent.trainable.scale,
+            ),
+            metadata=replace(
+                parent.metadata,
+                stable_id=stable_id,
+                lineage=(parent.metadata.stable_id,),
+                born_cycle=cycle,
+                cooldown_until_cycle=cycle,
+                grace_until_cycle=cycle,
+            ),
+        )
+
+
+def load_density_policy(policy_id: str) -> SourceAwareDensityPolicy:
+    if policy_id == DENSITY_POLICY:
+        return SourceAwareDensityPolicy(_DRAFT_DEFINITION)
+    if policy_id == LEGACY_DENSITY_POLICY:
+        return ControlledLegacyDensityPolicy(_LEGACY_DEFINITION)
+    raise DensityContractError(
+        "unknown_policy", f"Unsupported Density Policy: {policy_id}"
+    )
 
 
 def phase_from_supervision(phase: Any) -> DensityPhase:
