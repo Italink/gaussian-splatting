@@ -1288,6 +1288,7 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
             // self._definition.mutation_rate_denominator,
         )
         mutable = snapshot.by_id()
+        input_ids = set(mutable)
         operations: list[MutationOperation] = []
         mutated_parents: set[str] = set()
         donor_ids: set[str] = set()
@@ -1309,7 +1310,8 @@ class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
                 donor_candidates = [
                     item
                     for stable_id, item in mutable.items()
-                    if stable_id != parent_id
+                    if stable_id in input_ids
+                    and stable_id != parent_id
                     and stable_id not in protected
                     and stable_id not in donor_ids
                     and stable_id not in mutated_parents

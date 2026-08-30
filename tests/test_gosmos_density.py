@@ -42,6 +42,7 @@ from gosmos_trainer.density import (
     load_density_policy,
     refresh_surface_anchors,
     restore_checkpoint,
+    validate_mutation_plan,
     verify_checkpoint,
 )
 
@@ -782,6 +783,37 @@ class ControlledLegacyDensityTests(unittest.TestCase):
         self.assertEqual((highest,), split.source_ids)
         self.assertEqual(2, len(split.output_ids))
         self.assertEqual((3, 3), (plan.active_after, plan.peak_during_apply))
+
+    def test_multiple_mutations_produce_atomically_valid_plan(self):
+        count = 20
+        candidates = CandidatePool(
+            np.array([[index * 0.01, 0.0, 0.0] for index in range(count)]),
+            np.array([[0.0, 0.0, 1.0]] * count),
+            np.array([[64, 64, 64]] * count, dtype=np.uint8),
+            np.zeros(count, dtype=np.int64),
+            np.full(count, 0.5),
+        )
+        snapshot = _mature(
+            self.policy.initialize(candidates, BudgetEnvelope(count, count + 2))
+        )
+        overrides = {
+            item.metadata.stable_id: {CHANNEL_PRESSURE: 1.0}
+            for item in snapshot.gaussians
+        }
+        plan = self.policy.plan(
+            snapshot,
+            _window(self.policy, snapshot, overrides),
+            _joint(),
+            BudgetEnvelope(count, count + 2),
+        )
+
+        final = validate_mutation_plan(
+            plan,
+            tuple(item.metadata.stable_id for item in snapshot.gaussians),
+        )
+
+        self.assertEqual(count, len(final))
+        self.assertEqual(2, plan.diagnostics.ordinary_mutations)
 
 
 class DensityCheckpointAndAtomicApplyTests(unittest.TestCase):
