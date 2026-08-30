@@ -406,6 +406,27 @@ class DensityPolicyTests(unittest.TestCase):
         self.assertEqual(1.6, output.geometry_scale_divisor)
         self.assertEqual(parent.metadata.anchor, output.state.metadata.anchor)
 
+    def test_compact_growth_ignores_subthreshold_gradient_pressure(self):
+        overrides = {
+            item.metadata.stable_id: {CHANNEL_PRESSURE: 0.0004}
+            for item in self.snapshot.gaussians
+        }
+        aggregated = self.policy.aggregate_evidence(
+            self.snapshot, _window(self.policy, self.snapshot, overrides)
+        )
+
+        plan = self.policy.plan_compact_growth(
+            tuple(item.metadata for item in self.snapshot.gaussians),
+            aggregated,
+            (),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+
+        self.assertEqual(3, plan.active_after)
+        self.assertEqual((), plan.mutations)
+
     def test_black_and_weak_texture_are_not_pruned_by_rgb_or_opacity(self):
         overrides = {
             item.metadata.stable_id: {CHANNEL_RGB: 0.0, CHANNEL_PRESSURE: 0.0}

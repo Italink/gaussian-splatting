@@ -113,6 +113,7 @@ _LEGACY_DEFINITION = replace(
 )
 
 LEGACY_SCREEN_GRADIENT_THRESHOLD = "0.0002"
+SOURCE_SCREEN_GRADIENT_THRESHOLD = "0.0008"
 LEGACY_SPLIT_SCALE_DIVISOR = "1.6"
 
 
@@ -839,7 +840,12 @@ def _compact_aggregated_evidence(
 class SourceAwareDensityPolicy:
     def __init__(self, definition: DensityPolicyDefinition):
         self._definition = definition
-        self._fingerprint = _sha256(asdict(definition))
+        self._fingerprint = _sha256(
+            {
+                "definition": asdict(definition),
+                "screen_gradient_threshold": SOURCE_SCREEN_GRADIENT_THRESHOLD,
+            }
+        )
 
     @property
     def policy_id(self) -> str:
@@ -1143,7 +1149,7 @@ class SourceAwareDensityPolicy:
 
         if evidence_ready and phase.allows_net_densification and available_growth > 0:
             gradient_indices = np.flatnonzero(
-                compact.pressure >= float(LEGACY_SCREEN_GRADIENT_THRESHOLD)
+                compact.pressure >= float(SOURCE_SCREEN_GRADIENT_THRESHOLD)
             ).tolist()
             gradient_indices.sort(
                 key=lambda index: (
