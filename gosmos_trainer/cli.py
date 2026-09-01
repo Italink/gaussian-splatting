@@ -35,10 +35,15 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
         capabilities = build_capabilities(_repository_root())
         document = _load_request(path)
         validate_request(document, capabilities)
+        from .contract import ALL_TRAIN_VIEW_SPLIT_POLICY
         from .dataset import load_dataset
 
+        view_split_policy = document["extensions"].get(
+            "view_split_policy", ALL_TRAIN_VIEW_SPLIT_POLICY
+        )
         dataset = load_dataset(
             Path(document["dataset"]["path"]),
+            view_split_policy=view_split_policy,
             cache_packed_splits=frozenset({"train"}),
         )
     except ContractError as error:
@@ -62,6 +67,8 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
             "state": "dataset_validated",
             "dataset_sha256": dataset.dataset_sha256,
             "views": len(dataset.views),
+            "training_views": len(dataset.views_for_split("train")),
+            "view_split_policy": view_split_policy,
             "surface_triangles": len(dataset.surface.triangles),
             "candidates": len(dataset.candidates.positions),
         },

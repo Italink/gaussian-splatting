@@ -15,7 +15,13 @@ from typing import Any
 
 import numpy as np
 
-from .contract import DATASET_SCHEMA, ContractError
+from .contract import (
+    ALL_TRAIN_VIEW_SPLIT_POLICY,
+    BENCHMARK_HOLDOUT_VIEW_SPLIT_POLICY,
+    DATASET_SCHEMA,
+    VIEW_SPLIT_POLICIES,
+    ContractError,
+)
 from .surface import SurfaceMesh, SurfaceQuery
 
 COLOR_ENCODING = "png-rgba16-linear-premultiplied-q-coverage"
@@ -893,10 +899,17 @@ def _load_candidates(root: Path, material_count: int) -> CandidatePool:
     return load_candidate_pool(root / "initial_points.ply", material_count)
 
 
-def derive_view_split(index: int, count: int) -> str:
+def derive_view_split(
+    index: int,
+    count: int,
+    *,
+    policy: str = ALL_TRAIN_VIEW_SPLIT_POLICY,
+) -> str:
     if count <= 0 or index < 0 or index >= count:
         raise ValueError("View split index/count are invalid")
-    if count < 8:
+    if not isinstance(policy, str) or policy not in VIEW_SPLIT_POLICIES:
+        raise ValueError("View split policy is invalid")
+    if policy == ALL_TRAIN_VIEW_SPLIT_POLICY or count < 8:
         return "train"
     remainder = index % 8
     if remainder == 0:
@@ -1044,9 +1057,15 @@ def load_dataset(
     path: Path | str,
     expected_schema: str = DATASET_SCHEMA,
     *,
+    view_split_policy: str = ALL_TRAIN_VIEW_SPLIT_POLICY,
     cache_packed_splits: frozenset[str] = frozenset(),
 ) -> GosmosDataset:
     root = Path(path).expanduser().resolve()
+    if (
+        not isinstance(view_split_policy, str)
+        or view_split_policy not in VIEW_SPLIT_POLICIES
+    ):
+        _fail("dataset_invalid", f"Unknown view split policy: {view_split_policy}")
     if not root.is_dir():
         _fail("dataset_missing", f"Dataset directory does not exist: {root}")
     if not (root / "manifest.json").is_file():
@@ -1184,7 +1203,11 @@ def load_dataset(
                 paths[1],
                 paths[2],
                 inverse_depth_scale,
-                derive_view_split(camera_index, len(view_values)),
+                derive_view_split(
+                    camera_index,
+                    len(view_values),
+                    policy=view_split_policy,
+                ),
             )
         )
     view_tuple = tuple(views)

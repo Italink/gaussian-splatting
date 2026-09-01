@@ -140,19 +140,42 @@ class DatasetAdapterTests(unittest.TestCase):
             first_query.closest_point, second_query.closest_point
         )
 
-    def test_view_splits_are_disjoint_ordered_and_deterministic(self) -> None:
+    def test_all_captured_views_are_training_views_by_default(self) -> None:
         first = tuple(derive_view_split(index, 16) for index in range(16))
         second = tuple(derive_view_split(index, 16) for index in range(16))
         self.assertEqual(first, second)
+        self.assertEqual(("train",) * 16, first)
+
+    def test_benchmark_holdout_policy_keeps_evaluation_views_out_of_training(self) -> None:
+        splits = tuple(
+            derive_view_split(index, 16, policy="benchmark_holdout")
+            for index in range(16)
+        )
+
         self.assertEqual(
             (0, 8),
-            tuple(index for index, split in enumerate(first) if split == "acceptance"),
+            tuple(index for index, split in enumerate(splits) if split == "acceptance"),
         )
         self.assertEqual(
             (4, 12),
-            tuple(index for index, split in enumerate(first) if split == "calibration"),
+            tuple(index for index, split in enumerate(splits) if split == "calibration"),
         )
-        self.assertEqual(12, sum(split == "train" for split in first))
+        self.assertEqual(12, sum(split == "train" for split in splits))
+
+    def test_dataset_adapter_accepts_an_explicit_benchmark_holdout_policy(self) -> None:
+        dataset = load_dataset(
+            DATASET_FIXTURE,
+            view_split_policy="benchmark_holdout",
+        )
+
+        self.assertEqual((0,), tuple(view.camera_index for view in dataset.views))
+        self.assertEqual(("train",), tuple(view.split for view in dataset.views))
+
+    def test_dataset_adapter_rejects_an_unknown_view_split_policy(self) -> None:
+        with self.assertRaises(ContractError) as raised:
+            load_dataset(DATASET_FIXTURE, view_split_policy="implicit_magic")
+
+        self.assertEqual("dataset_invalid", raised.exception.code)
 
     def test_validated_packed_train_view_is_consumed_before_redecode(self) -> None:
         dataset = load_dataset(
@@ -350,12 +373,14 @@ class DatasetAdapterTests(unittest.TestCase):
                 exit_code = run_request(request_path, EventWriter(stream))
             events = [json.loads(line) for line in stream.getvalue().splitlines()]
             self.assertEqual(0, exit_code)
-            self.assertTrue(
-                any(
-                    event["payload"].get("state") == "dataset_validated"
-                    for event in events
-                )
+            dataset_event = next(
+                event["payload"]
+                for event in events
+                if event["payload"].get("state") == "dataset_validated"
             )
+            self.assertEqual(1, dataset_event["views"])
+            self.assertEqual(1, dataset_event["training_views"])
+            self.assertEqual("all_train", dataset_event["view_split_policy"])
             self.assertEqual("succeeded", events[-1]["payload"]["status"])
 
             colmap_root = Path(temporary) / "colmap"

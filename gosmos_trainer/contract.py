@@ -13,6 +13,11 @@ CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v1"
 OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
 BASECOLOR_SH_DEGREE = 0
 DATASET_SCHEMA = "gosmos-model-to-gs/v1"
+ALL_TRAIN_VIEW_SPLIT_POLICY = "all_train"
+BENCHMARK_HOLDOUT_VIEW_SPLIT_POLICY = "benchmark_holdout"
+VIEW_SPLIT_POLICIES = frozenset(
+    {ALL_TRAIN_VIEW_SPLIT_POLICY, BENCHMARK_HOLDOUT_VIEW_SPLIT_POLICY}
+)
 SEED_SET_REFERENCE_SCHEMA = "gosmos-seed-set-reference/v1"
 SEED_SET_SCHEMA = "gosmos-seed-set/v1"
 INITIALIZATION_STRATEGIES = (
@@ -187,6 +192,15 @@ def _validate_initialization_extension(extensions: Mapping[str, Any]) -> str | N
     return schema
 
 
+def _validate_view_split_policy_extension(extensions: Mapping[str, Any]) -> None:
+    policy = extensions.get("view_split_policy", ALL_TRAIN_VIEW_SPLIT_POLICY)
+    if not isinstance(policy, str) or policy not in VIEW_SPLIT_POLICIES:
+        raise ContractError(
+            "invalid_field",
+            "extensions.view_split_policy must be all_train or benchmark_holdout",
+        )
+
+
 def validate_request(
     document: Mapping[str, Any],
     capabilities: Mapping[str, Any] | None = None,
@@ -283,6 +297,7 @@ def validate_request(
     if not isinstance(extensions, Mapping):
         raise ContractError("invalid_field", "extensions must be an object")
     initialization_schema = _validate_initialization_extension(extensions)
+    _validate_view_split_policy_extension(extensions)
 
     if capabilities is not None:
         if capabilities.get("schema") != CAPABILITIES_SCHEMA:

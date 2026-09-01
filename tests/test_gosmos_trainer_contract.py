@@ -141,6 +141,24 @@ class TrainerRequestTests(unittest.TestCase):
             validate_request(document, make_capabilities())
         self.assertEqual("unknown_field", raised.exception.code)
 
+    def test_benchmark_view_holdout_is_an_explicit_request_policy(self) -> None:
+        document = make_request()
+        document["extensions"]["view_split_policy"] = "benchmark_holdout"
+        document["request_sha256"] = request_sha256(document)
+        validate_request(document, make_capabilities())
+
+        document["extensions"]["view_split_policy"] = "implicit_magic"
+        document["request_sha256"] = request_sha256(document)
+        with self.assertRaises(ContractError) as raised:
+            validate_request(document, make_capabilities())
+        self.assertEqual("invalid_field", raised.exception.code)
+
+        document["extensions"]["view_split_policy"] = {"mode": "benchmark_holdout"}
+        document["request_sha256"] = request_sha256(document)
+        with self.assertRaises(ContractError) as raised:
+            validate_request(document, make_capabilities())
+        self.assertEqual("invalid_field", raised.exception.code)
+
 
 class EventWriterTests(unittest.TestCase):
     def test_event_stream_is_ndjson_and_terminal_is_unique(self) -> None:

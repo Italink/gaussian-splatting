@@ -71,6 +71,9 @@
     "extensions": {
       "type": "object",
       "properties": {
+        "view_split_policy": {
+          "enum": ["all_train", "benchmark_holdout"]
+        },
         "initialization": {
           "type": "object",
           "additionalProperties": false,
