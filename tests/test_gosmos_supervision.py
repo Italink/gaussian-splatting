@@ -1,6 +1,7 @@
 import math
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 try:
     import torch
@@ -33,6 +34,7 @@ try:
         SupervisionContractError,
         SurfaceBatch,
         TargetMoments,
+        _masked_dssim,
         load_supervision_profile,
     )
 except (ImportError, OSError):
@@ -110,6 +112,58 @@ def _evaluate(target, render, surface, attribution, *, extent=1.0, update=50):
 
 @unittest.skipUnless(torch is not None, "PyTorch required")
 class ExactGeometrySupervisionTests(unittest.TestCase):
+    def test_rgb_fast_path_matches_full_loss_when_geometry_is_exact(self):
+        target, render, surface, attribution = _fixture()
+        render = replace(render, color=_image(0.2, 3).requires_grad_())
+        profile = load_supervision_profile(SUPERVISION_PROFILE)
+
+        full = profile.evaluate(
+            target,
+            render,
+            surface,
+            attribution,
+            update=50,
+            total_updates=100,
+            asset_extent_meters=1.0,
+            collect_support=False,
+            collect_evidence=False,
+        )
+        fast = profile.evaluate_rgb_fast(
+            target,
+            render.color,
+            update=50,
+            total_updates=100,
+            asset_extent_meters=1.0,
+        )
+
+        self.assertTrue(torch.allclose(full.total_loss, fast.total_loss, atol=1.0e-7))
+        self.assertIsNone(fast.evidence)
+        self.assertEqual(full.phase, fast.phase)
+
+    @unittest.skipUnless(
+        torch is not None and torch.cuda.is_available(), "CUDA required"
+    )
+    def test_cuda_masked_dssim_uses_fused_path_and_masks_background_gradient(self):
+        prediction = torch.rand(
+            (3, 32, 32), dtype=torch.float32, device="cuda", requires_grad=True
+        )
+        target = torch.rand((3, 32, 32), dtype=torch.float32, device="cuda")
+        mask = torch.zeros((1, 32, 32), dtype=torch.bool, device="cuda")
+        mask[:, 8:24, 8:24] = True
+
+        with patch(
+            "gosmos_trainer.supervision.F.conv2d",
+            side_effect=AssertionError("CUDA D-SSIM used the reference conv2d path"),
+        ):
+            loss, valid = _masked_dssim(prediction, target, mask)
+            loss[valid].mean().backward()
+
+        self.assertTrue(valid.equal(mask))
+        self.assertGreater(prediction.grad[:, 8:24, 8:24].abs().sum().item(), 0.0)
+        outside = prediction.grad.clone()
+        outside[:, 8:24, 8:24] = 0.0
+        self.assertEqual(0.0, outside.abs().sum().item())
+
     def test_rgb_only_control_keeps_schedule_but_removes_geometry_pressure(self):
         exact = load_supervision_profile(SUPERVISION_PROFILE)
         rgb_only = load_supervision_profile(RGB_ONLY_SUPERVISION_PROFILE)
@@ -230,6 +284,11 @@ class ExactGeometrySupervisionTests(unittest.TestCase):
                 "exact_geometry_supervision_draft",
                 "typed_density_evidence",
                 "dual_band_surface_shell",
+                "fused_masked_ssim_v1",
+                "sparse_exact_supervision_v1",
+                "basecolor_sh0_v1",
+                "packed_mixed_precision_target_cache_v1",
+                "free_space_tail_regularization_v1",
             ],
         }
         profile.validate_capabilities(capabilities)
@@ -286,7 +345,9 @@ class ExactGeometrySupervisionTests(unittest.TestCase):
         self.assertEqual(0, result.diagnostic(TERM_RGB_L1).support_count)
         self.assertEqual(0, result.diagnostic(TERM_RGB_DSSIM).support_count)
         self.assertEqual(0.0, result.diagnostic(TERM_RGB_L1).value.item())
-        self.assertGreater(result.diagnostic(TERM_FREE_SPACE).value.item(), 0.0)
+        self.assertAlmostEqual(
+            0.375, result.diagnostic(TERM_FREE_SPACE).value.item(), places=6
+        )
         result.total_loss.backward()
         self.assertGreater(render.alpha.grad.mean().item(), 0.0)
         self.assertTrue(torch.equal(render.color.grad, torch.zeros_like(render.color)))

@@ -11,7 +11,17 @@ EVENT_SCHEMA = "gosmos-trainer-event/v1"
 FINGERPRINT_SCHEMA = "gosmos-trainer-fingerprint/v1"
 CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v1"
 OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
+BASECOLOR_SH_DEGREE = 0
 DATASET_SCHEMA = "gosmos-model-to-gs/v1"
+SEED_SET_REFERENCE_SCHEMA = "gosmos-seed-set-reference/v1"
+SEED_SET_SCHEMA = "gosmos-seed-set/v1"
+INITIALIZATION_STRATEGIES = (
+    "QEMMeshSeed",
+    "ExactNanoGS",
+    "ScaleTopK",
+    "ProgressiveScaleTopKLOD",
+    "RandomSurface",
+)
 RASTERIZER_CONTRACT = "gosmos-raster-moments/v1"
 SUPERVISION_PROFILE = "gosmos-exact-geometry/draft-1"
 RGB_ONLY_SUPERVISION_PROFILE = "gosmos-rgb-only-controlled/draft-1"
@@ -34,7 +44,6 @@ _TOP_LEVEL_FIELDS = {
     "output",
     "training",
     "resume",
-    "license",
     "extensions",
 }
 
@@ -86,6 +95,17 @@ def _require_integer(parent: Mapping[str, Any], name: str, minimum: int) -> int:
     return value
 
 
+def _require_sha256(parent: Mapping[str, Any], name: str) -> str:
+    value = _require_string(parent, name)
+    if len(value) != 64:
+        raise ContractError("invalid_field", f"{name} must be SHA-256")
+    try:
+        bytes.fromhex(value)
+    except ValueError as error:
+        raise ContractError("invalid_field", f"{name} must be SHA-256") from error
+    return value
+
+
 def _require_exact_fields(
     parent: Mapping[str, Any], expected: set[str], context: str
 ) -> None:
@@ -131,6 +151,42 @@ def _require_supported(
         )
 
 
+def _validate_initialization_extension(extensions: Mapping[str, Any]) -> str | None:
+    initialization = extensions.get("initialization")
+    if initialization is None:
+        return None
+    if not isinstance(initialization, Mapping):
+        raise ContractError(
+            "invalid_field", "extensions.initialization must be an object"
+        )
+    _require_exact_fields(
+        initialization,
+        {"schema", "path", "sha256"},
+        "extensions.initialization",
+    )
+    schema = _require_string(initialization, "schema")
+    if schema != SEED_SET_REFERENCE_SCHEMA:
+        raise ContractError(
+            "unsupported_version", "Unsupported initialization reference schema"
+        )
+    if not _is_nonempty_path(_require_string(initialization, "path")):
+        raise ContractError(
+            "invalid_field", "extensions.initialization.path must not be empty"
+        )
+    digest = _require_string(initialization, "sha256")
+    if len(digest) != 64:
+        raise ContractError(
+            "invalid_field", "extensions.initialization.sha256 must be SHA-256"
+        )
+    try:
+        bytes.fromhex(digest)
+    except ValueError as error:
+        raise ContractError(
+            "invalid_field", "extensions.initialization.sha256 must be SHA-256"
+        ) from error
+    return schema
+
+
 def validate_request(
     document: Mapping[str, Any],
     capabilities: Mapping[str, Any] | None = None,
@@ -154,36 +210,23 @@ def validate_request(
     fingerprint = _require_mapping(document, "trainer_fingerprint")
     _require_exact_fields(
         fingerprint,
-        {"schema", "commit", "capability_sha256", "license_sha256", "nested_revisions"},
+        {
+            "schema",
+            "source_id",
+            "content_sha256",
+            "capability_sha256",
+            "license_sha256",
+        },
         "trainer_fingerprint",
     )
     if fingerprint.get("schema") != FINGERPRINT_SCHEMA:
         raise ContractError(
             "unsupported_version", "Unsupported Trainer fingerprint schema"
         )
-    _require_string(fingerprint, "commit")
-    if len(_require_string(fingerprint, "capability_sha256")) != 64:
-        raise ContractError(
-            "invalid_field", "trainer_fingerprint.capability_sha256 must be SHA-256"
-        )
-    if len(_require_string(fingerprint, "license_sha256")) != 64:
-        raise ContractError(
-            "invalid_field", "trainer_fingerprint.license_sha256 must be SHA-256"
-        )
-    nested_revisions = fingerprint.get("nested_revisions")
-    if not isinstance(nested_revisions, list):
-        raise ContractError(
-            "invalid_field", "trainer_fingerprint.nested_revisions must be an array"
-        )
-    for revision in nested_revisions:
-        if not isinstance(revision, Mapping):
-            raise ContractError("invalid_field", "nested revision must be an object")
-        _require_exact_fields(revision, {"path", "commit", "status"}, "nested revision")
-        _require_string(revision, "path")
-        _require_string(revision, "commit")
-        if revision.get("status") != "clean":
-            raise ContractError("invalid_field", "nested revision must be clean")
-
+    _require_string(fingerprint, "source_id")
+    _require_sha256(fingerprint, "content_sha256")
+    _require_sha256(fingerprint, "capability_sha256")
+    _require_sha256(fingerprint, "license_sha256")
     dataset = _require_mapping(document, "dataset")
     _require_exact_fields(dataset, {"schema", "path"}, "dataset")
     dataset_schema = _require_string(dataset, "schema")
@@ -236,16 +279,10 @@ def validate_request(
         )
     checkpoint_schema = _require_string(resume, "compatibility")
 
-    license_value = _require_mapping(document, "license")
-    _require_exact_fields(license_value, {"acknowledged"}, "license")
-    if license_value.get("acknowledged") is not True:
-        raise ContractError(
-            "license_not_acknowledged", "Trainer license terms must be acknowledged"
-        )
-
     extensions = document.get("extensions", {})
     if not isinstance(extensions, Mapping):
         raise ContractError("invalid_field", "extensions must be an object")
+    initialization_schema = _validate_initialization_extension(extensions)
 
     if capabilities is not None:
         if capabilities.get("schema") != CAPABILITIES_SCHEMA:
@@ -258,11 +295,19 @@ def validate_request(
         _require_supported(capabilities, "density_policies", density_policy)
         _require_supported(capabilities, "output_profiles", output_profile)
         _require_supported(capabilities, "checkpoints", checkpoint_schema)
+        if initialization_schema is not None:
+            _require_supported(
+                capabilities, "initializations", initialization_schema
+            )
         source = _require_mapping(capabilities, "source")
         license_metadata = _require_mapping(capabilities, "license")
-        if fingerprint["commit"] != source.get("commit"):
+        if fingerprint["source_id"] != source.get("id"):
             raise ContractError(
-                "fingerprint_mismatch", "Trainer commit changed after preflight"
+                "fingerprint_mismatch", "Trainer source identity changed after preflight"
+            )
+        if fingerprint["content_sha256"] != source.get("content_sha256"):
+            raise ContractError(
+                "fingerprint_mismatch", "Trainer content changed after preflight"
             )
         if fingerprint["capability_sha256"] != capabilities.get("capability_sha256"):
             raise ContractError(
@@ -271,9 +316,4 @@ def validate_request(
         if fingerprint["license_sha256"] != license_metadata.get("sha256"):
             raise ContractError(
                 "fingerprint_mismatch", "Trainer license changed after preflight"
-            )
-        if fingerprint["nested_revisions"] != source.get("nested_revisions"):
-            raise ContractError(
-                "fingerprint_mismatch",
-                "Trainer nested revisions changed after preflight",
             )

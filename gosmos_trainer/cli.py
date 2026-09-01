@@ -37,7 +37,10 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
         validate_request(document, capabilities)
         from .dataset import load_dataset
 
-        dataset = load_dataset(Path(document["dataset"]["path"]))
+        dataset = load_dataset(
+            Path(document["dataset"]["path"]),
+            cache_packed_splits=frozenset({"train"}),
+        )
     except ContractError as error:
         event_writer.emit(
             "failure",

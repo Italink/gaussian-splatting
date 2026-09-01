@@ -12,6 +12,8 @@ from gosmos_trainer.contract import (
 )
 from gosmos_trainer.dataset import CandidatePool
 from gosmos_trainer.density import (
+    ACCELERATED_NEAREST_CANDIDATE_COUNT,
+    ACCELERATED_NEAREST_MAX_DEMANDS,
     CHANNEL_COVERAGE,
     CHANNEL_DEPTH,
     CHANNEL_FREE_SPACE,
@@ -250,6 +252,10 @@ class DensityInitializationTests(unittest.TestCase):
 
 
 class DensityPolicyTests(unittest.TestCase):
+    def test_accelerated_parent_matching_uses_bounded_candidate_rows(self):
+        self.assertEqual(16, ACCELERATED_NEAREST_CANDIDATE_COUNT)
+        self.assertEqual(8192, ACCELERATED_NEAREST_MAX_DEMANDS)
+
     def setUp(self):
         self.policy = load_density_policy(DENSITY_POLICY)
         self.snapshot = _mature(
@@ -369,8 +375,121 @@ class DensityPolicyTests(unittest.TestCase):
         self.assertEqual(1, len(first.mutations))
         self.assertEqual(CLONE, first.mutations[0].kind)
         self.assertEqual(1, len(first.mutations[0].outputs))
+        self.assertTrue(
+            first.mutations[0].outputs[0].initialize_base_color_from_source
+        )
         self.assertFalse(hasattr(first, "final_gaussians"))
         self.assertEqual(first, second)
+
+        import torch
+
+        if torch.cuda.is_available():
+            accelerated = self.policy.plan_compact_growth(
+                metadata,
+                aggregated,
+                (demand,),
+                _joint(),
+                BudgetEnvelope(4, 5),
+                cycle=self.snapshot.cycle,
+                torch=torch,
+            )
+            self.assertEqual(first, accelerated)
+
+    def test_compact_growth_fingerprint_covers_all_surface_demand_fields(self):
+        demand = SurfaceDemand(
+            _source("detail-demand", (0.005, 0.0, 0.0), priority=1.0),
+            persistence_cycles=3,
+            channels=_channels(**{CHANNEL_RGB: 1.0}),
+        )
+        aggregated = self.policy.aggregate_evidence(
+            self.snapshot,
+            _window(self.policy, self.snapshot, demands=(demand,)),
+        )
+        metadata = tuple(item.metadata for item in self.snapshot.gaussians)
+
+        baseline = self.policy.plan_compact_growth(
+            metadata,
+            aggregated,
+            (demand,),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+        changed = self.policy.plan_compact_growth(
+            metadata,
+            aggregated,
+            (
+                replace(
+                    demand,
+                    source=replace(demand.source, tangent=(1.0, 0.0, 0.0)),
+                ),
+            ),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+
+        self.assertNotEqual(baseline.input_fingerprint, changed.input_fingerprint)
+
+    def test_compact_growth_trusted_fast_path_is_plan_identical(self):
+        demand = SurfaceDemand(
+            _source("detail-demand", (0.005, 0.0, 0.0), priority=1.0),
+            persistence_cycles=3,
+            channels=_channels(**{CHANNEL_RGB: 1.0}),
+        )
+        aggregated = self.policy.aggregate_evidence(
+            self.snapshot,
+            _window(self.policy, self.snapshot, demands=(demand,)),
+        )
+        metadata = tuple(item.metadata for item in self.snapshot.gaussians)
+
+        strict = self.policy.plan_compact_growth(
+            metadata,
+            aggregated,
+            (demand,),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+        )
+        trusted = self.policy.plan_compact_growth(
+            metadata,
+            aggregated,
+            (demand,),
+            _joint(),
+            BudgetEnvelope(4, 5),
+            cycle=self.snapshot.cycle,
+            trusted_inputs=True,
+        )
+
+        self.assertEqual(strict, trusted)
+
+    def test_compact_growth_skips_parent_search_when_target_is_saturated(self):
+        demand = SurfaceDemand(
+            _source("detail-demand", (0.005, 0.0, 0.0), priority=1.0),
+            persistence_cycles=3,
+            channels=_channels(**{CHANNEL_RGB: 1.0}),
+        )
+        aggregated = self.policy.aggregate_evidence(
+            self.snapshot,
+            _window(self.policy, self.snapshot, demands=(demand,)),
+        )
+        metadata = tuple(item.metadata for item in self.snapshot.gaussians)
+
+        with patch("gosmos_trainer.density._AnchorSpatialIndex") as spatial_index:
+            plan = self.policy.plan_compact_growth(
+                metadata,
+                aggregated,
+                (demand,),
+                _joint(),
+                BudgetEnvelope(3, 4),
+                cycle=self.snapshot.cycle,
+            )
+
+        spatial_index.assert_not_called()
+        self.assertEqual(3, plan.active_after)
+        self.assertEqual((), plan.mutations)
+        self.assertTrue(plan.diagnostics.saturation)
+        self.assertEqual(("detail-demand",), plan.diagnostics.unmet_demand_ids)
 
     def test_compact_growth_clones_small_gradient_footprints(self):
         parent = self.snapshot.gaussians[0]

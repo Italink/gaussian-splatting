@@ -319,12 +319,16 @@ def apply_compact_plan_to_gaussian_model(
     candidate_states = {}
     appearance_groups = {"f_dc", "f_rest", "opacity"}
     geometry_groups = {"xyz", "scaling", "rotation"}
+    source_rows = _all_parameter_rows(
+        tuple(output.state for output in outputs), device, model.get_xyz.dtype
+    )
     for name in _GROUP_ATTRIBUTES:
         group = groups[name]
         old_parameter = group["params"][0]
         retained = old_parameter.detach().index_select(0, retained_old_indices)
-        new_rows = []
-        for output in outputs:
+        inherited_final_indices = []
+        inherited_old_indices = []
+        for output_index, output in enumerate(outputs):
             inherited_id = (
                 output.inherit_appearance_from
                 if name in appearance_groups
@@ -332,18 +336,30 @@ def apply_compact_plan_to_gaussian_model(
                 if name in geometry_groups
                 else None
             )
-            if inherited_id is not None:
+            use_source_base_color = (
+                name == "f_dc" and output.initialize_base_color_from_source
+            )
+            if inherited_id is not None and not use_source_base_color:
                 inherited_index = old_index.get(inherited_id)
                 if inherited_index is None:
                     raise DensityContractError(
                         "plan_invalid", "Compact inheritance parent is missing"
                     )
-                new_rows.append(
-                    old_parameter.detach()[inherited_index : inherited_index + 1]
-                )
-            else:
-                new_rows.append(_parameter_row(name, output.state, old_parameter))
-        new_values = torch.cat(new_rows, dim=0)
+                inherited_final_indices.append(output_index)
+                inherited_old_indices.append(inherited_index)
+        new_values = source_rows[name]
+        if inherited_final_indices:
+            destination = torch.tensor(
+                inherited_final_indices, device=device, dtype=torch.int64
+            )
+            source = torch.tensor(
+                inherited_old_indices, device=device, dtype=torch.int64
+            )
+            new_values.index_copy_(
+                0,
+                destination,
+                old_parameter.detach().index_select(0, source),
+            )
         if name == "scaling":
             divisors = torch.tensor(
                 [output.geometry_scale_divisor for output in outputs],
@@ -447,12 +463,47 @@ def _all_parameter_rows(
     device: torch.device,
     dtype: torch.dtype,
 ) -> dict[str, Tensor]:
-    prototype = SimpleNamespace(device=device, dtype=dtype)
-    grouped = {name: [] for name in _GROUP_ATTRIBUTES}
-    for gaussian in gaussians:
-        for name in grouped:
-            grouped[name].append(_parameter_row(name, gaussian, prototype))
-    return {name: torch.cat(rows, dim=0) for name, rows in grouped.items()}
+    trainables = tuple(gaussian.trainable for gaussian in gaussians)
+    rest_lengths = {len(trainable.sh_rest) for trainable in trainables}
+    if len(rest_lengths) != 1 or next(iter(rest_lengths)) % 3 != 0:
+        raise DensityContractError("invalid_snapshot", "SH rest shape is invalid")
+    coefficients = next(iter(rest_lengths)) // 3
+    rest = torch.tensor(
+        [trainable.sh_rest for trainable in trainables],
+        device=device,
+        dtype=dtype,
+    ).reshape(len(trainables), 3, coefficients).transpose(1, 2).contiguous()
+    return {
+        "xyz": torch.tensor(
+            [trainable.position for trainable in trainables],
+            device=device,
+            dtype=dtype,
+        ),
+        "f_dc": torch.tensor(
+            [trainable.sh_dc for trainable in trainables],
+            device=device,
+            dtype=dtype,
+        ).unsqueeze(1),
+        "f_rest": rest,
+        "opacity": torch.tensor(
+            [trainable.opacity_logit for trainable in trainables],
+            device=device,
+            dtype=dtype,
+        ).unsqueeze(1),
+        "scaling": torch.tensor(
+            [
+                [_log_scale(scale) for scale in trainable.scale]
+                for trainable in trainables
+            ],
+            device=device,
+            dtype=dtype,
+        ),
+        "rotation": torch.tensor(
+            [trainable.rotation_wxyz for trainable in trainables],
+            device=device,
+            dtype=dtype,
+        ),
+    }
 
 
 def _parameter_row(name: str, gaussian: GaussianState, like: Any) -> Tensor:

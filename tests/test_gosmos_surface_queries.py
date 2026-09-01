@@ -74,6 +74,33 @@ class SurfaceQueryTests(unittest.TestCase):
             np.array([result.distance_meters for result in second]),
         )
 
+    def test_cuda_batch_matches_cpu_results_when_available(self) -> None:
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        query = SurfaceQuery(make_square(duplicate_first_triangle=True), leaf_size=1)
+        points = np.vstack(
+            (
+                np.random.default_rng(31).uniform(-0.5, 1.5, size=(64, 3)),
+                np.array([[0.25, 0.25, 0.5], [0.5, 0.5, 0.0]]),
+            )
+        )
+
+        reference = query.nearest_batch(points)
+        accelerated = query.nearest_batch_accelerated(
+            points, torch, chunk_size=1, candidate_count=2
+        )
+
+        self.assertEqual(
+            tuple(result.triangle_index for result in reference),
+            tuple(result.triangle_index for result in accelerated),
+        )
+        np.testing.assert_array_equal(
+            np.array([result.distance_meters for result in reference]),
+            np.array([result.distance_meters for result in accelerated]),
+        )
+
     def test_degenerate_and_non_finite_geometry_are_rejected(self) -> None:
         mesh = make_square()
         degenerate = SurfaceMesh(

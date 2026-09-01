@@ -44,6 +44,28 @@ class _Dataset:
         )
 
 
+class _PackedDataset:
+    def __init__(self):
+        self.load_count = 0
+
+    def load_packed_view(self, camera_index: int):
+        self.load_count += 1
+        height = 2
+        width = 3
+        color = np.full((height, width, 3), camera_index, dtype=np.uint16)
+        coverage = np.full((height, width), 65535, dtype=np.uint16)
+        geometry = np.zeros((height, width, 4), dtype=np.uint16)
+        geometry[..., :2] = 32768
+        geometry[..., 3] = 65535
+        return SimpleNamespace(
+            record=SimpleNamespace(inverse_depth_scale=0.5),
+            camera=SimpleNamespace(index=camera_index),
+            color=color,
+            coverage=coverage,
+            geometry=geometry,
+        )
+
+
 def _metadata(position: tuple[float, float, float]):
     return SimpleNamespace(
         stable_id=f"stable-{position[0]}",
@@ -102,12 +124,16 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual(0.5, timings["apply_seconds"])
         self.assertEqual(0.0, timings["window_seconds"])
 
-    def test_density_evidence_covers_complete_joint_allocation_epochs(self):
+    def test_density_evidence_uses_stratified_joint_allocation_subsets(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
         updates = _density_evidence_update_indices(profile, 7000, 96)
 
-        self.assertEqual(tuple(range(1400, 5528)), updates)
-        self.assertEqual(43, len(updates) // 96)
+        self.assertEqual(43 * 16, len(updates))
+        self.assertEqual(
+            (1400, 1406, 1412, 1419, 1425, 1431, 1438, 1444,
+             1450, 1457, 1463, 1469, 1476, 1482, 1488, 1495),
+            updates[:16],
+        )
         self.assertNotIn(1399, updates)
         self.assertNotIn(5528, updates)
         self.assertNotIn(6999, updates)
@@ -190,6 +216,7 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual(1, len(second))
         self.assertEqual(2, second[0].persistence_cycles)
         self.assertEqual((0.5, 0.0, 2.0), second[0].source.position)
+        self.assertIs(float, type(second[0].source.local_spacing_meters))
         np.testing.assert_allclose(
             (0.2, 0.4, 0.6), second[0].source.base_color, atol=1.0e-7
         )
@@ -264,6 +291,122 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual(1, len(rgb_demands))
         self.assertEqual((1.5, 0.0, 2.0), rgb_demands[0].source.position)
 
+    def test_surface_demand_averages_repeated_view_colors(self):
+        accumulator = training_module._SurfaceDemandAccumulator(
+            torch, max_per_view=1, nms_radius=0, minimum_views=1
+        )
+        coverage = torch.ones((1, 1, 1), dtype=torch.float32)
+        color = torch.zeros((3, 1, 1), dtype=torch.float32)
+        inverse_depth = torch.ones((1, 1, 1), dtype=torch.float32)
+        target = SimpleNamespace(
+            color=color,
+            coverage=coverage,
+            inverse_depth=inverse_depth,
+        )
+        evidence = SimpleNamespace(
+            pixel_channels=(
+                SimpleNamespace(
+                    name="rgb_l1",
+                    values=torch.ones((1, 1, 1), dtype=torch.float32),
+                    valid=coverage > 0.0,
+                ),
+            )
+        )
+        camera = SimpleNamespace(
+            fx=1.0,
+            fy=1.0,
+            cx=0.5,
+            cy=0.5,
+            rotation_rows=np.eye(3, dtype=np.float64),
+            translation=np.zeros(3, dtype=np.float64),
+        )
+
+        class _SurfaceQuery:
+            @staticmethod
+            def nearest(point):
+                return SimpleNamespace(
+                    closest_point=np.asarray(point, dtype=np.float64),
+                    reference_normal=np.array([0.0, 0.0, 1.0]),
+                    triangle_index=7,
+                    barycentric=np.array([0.25, 0.25, 0.5]),
+                    material_index=0,
+                )
+
+        color[:, 0, 0] = torch.tensor([1.0, 0.0, 0.0])
+        accumulator.add(target, evidence, camera, _SurfaceQuery(), 0)
+        color[:, 0, 0] = torch.tensor([0.0, 0.0, 1.0])
+        accumulator.add(target, evidence, camera, _SurfaceQuery(), 1)
+        demands = accumulator.finish_cycle()
+
+        self.assertEqual(1, len(demands))
+        np.testing.assert_allclose(
+            (0.5, 0.0, 0.5), demands[0].source.base_color, atol=1.0e-7
+        )
+
+    def test_surface_demand_allocates_half_of_full_channel_capacity_to_rgb(self):
+        accumulator = training_module._SurfaceDemandAccumulator(
+            torch, max_per_view=6
+        )
+
+        limits = accumulator._sampling_limits(
+            ["rgb", "coverage", "depth", "normal"]
+        )
+
+        self.assertEqual(3, limits["rgb"])
+        self.assertEqual(1, limits["coverage"])
+        self.assertEqual(1, limits["depth"])
+        self.assertEqual(1, limits["normal"])
+
+    def test_rgb_detail_uses_tighter_nms_than_geometry(self):
+        accumulator = training_module._SurfaceDemandAccumulator(
+            torch, max_per_view=2, nms_radius=4
+        )
+        score = torch.tensor([[0.0, 0.2, 0.0, 0.19, 0.0]])
+        valid = torch.ones_like(score, dtype=torch.bool)
+
+        rgb_indices = accumulator._top_indices(
+            score, valid, 2, nms_radius=accumulator._RGB_NMS_RADIUS
+        )
+        geometry_indices = accumulator._top_indices(
+            score, valid, 2, nms_radius=4
+        )
+
+        self.assertEqual([1, 3], rgb_indices)
+        self.assertEqual([1], geometry_indices)
+
+    def test_surface_demand_identity_preserves_subpixel_barycentric_detail(self):
+        accumulator = training_module._SurfaceDemandAccumulator(torch)
+        first = SimpleNamespace(
+            triangle_index=7,
+            barycentric=np.array([0.25, 0.25, 0.5]),
+        )
+        second = SimpleNamespace(
+            triangle_index=7,
+            barycentric=np.array([0.25 + 1.0 / 2048.0, 0.25, 0.5 - 1.0 / 2048.0]),
+        )
+
+        self.assertNotEqual(
+            accumulator._source_id(first), accumulator._source_id(second)
+        )
+
+    def test_appearance_regularization_penalizes_reference_drift_and_gamut(self):
+        colors = torch.tensor(
+            [[0.5, 0.5, 0.5], [1.4, 0.2, -0.1]], dtype=torch.float32
+        )
+        features = ((colors - 0.5) / training_module._SH_C0).reshape(2, 1, 3)
+        features.requires_grad_(True)
+        model = SimpleNamespace(get_features_dc=features)
+        reference = torch.full((2, 3), 0.5, dtype=torch.float32)
+
+        total, reference_penalty, gamut_penalty = (
+            training_module._appearance_regularization(model, reference, torch)
+        )
+        total.backward()
+
+        self.assertGreater(float(reference_penalty), 0.0)
+        self.assertGreater(float(gamut_penalty), 0.0)
+        self.assertIsNotNone(features.grad)
+
     def test_target_cache_decodes_each_training_view_once(self):
         dataset = _Dataset()
         cache = _TrainingTargetCache(
@@ -281,6 +424,43 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertIs(first, second)
         self.assertEqual("cpu_resident", cache.strategy)
         self.assertEqual(384, cache.decoded_bytes)
+        self.assertEqual(0, cache.retained_source_view_count)
+        source = cache.source_view(1)
+        self.assertEqual((2, 3, 3), source.premultiplied_color.shape)
+        self.assertTrue(np.allclose(0.1, source.premultiplied_color))
+
+    @unittest.skipUnless(
+        torch is not None and torch.cuda.is_available(), "CUDA required"
+    )
+    def test_target_cache_keeps_large_cuda_dataset_packed_on_host(self):
+        dataset = _PackedDataset()
+        cache = _TrainingTargetCache(
+            dataset,
+            (0, 1),
+            torch,
+            torch.device("cuda"),
+            gpu_budget_bytes=0,
+        )
+
+        self.assertEqual(2, dataset.load_count)
+        self.assertEqual("cpu_packed_mixed_precision", cache.strategy)
+        self.assertEqual(384, cache.decoded_bytes)
+        self.assertEqual(156, cache.resident_bytes)
+        self.assertEqual(0, cache.retained_source_view_count)
+        target = cache.get(1)
+        torch.cuda.synchronize()
+        self.assertEqual("cuda:0", str(target.color.device))
+        self.assertTrue(torch.allclose(target.coverage, torch.ones_like(target.coverage)))
+        self.assertTrue(
+            torch.allclose(target.inverse_depth, torch.full_like(target.inverse_depth, 0.5))
+        )
+        expected_normal = torch.tensor(
+            [2.0 * 128.0 / 255.0 - 1.0, 2.0 * 128.0 / 255.0 - 1.0, -1.0],
+            device="cuda",
+        ).reshape(3, 1, 1).expand_as(target.normal)
+        self.assertTrue(torch.allclose(target.normal, expected_normal, atol=1.0e-6))
+        source = cache.source_view(1)
+        self.assertTrue(np.allclose(1.0 / 65535.0, source.premultiplied_color))
 
     def test_surface_cache_reuses_static_tensors_until_invalidated(self):
         model = SimpleNamespace(

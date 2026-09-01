@@ -11,6 +11,11 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+try:
+    from fused_ssim import FusedSSIMMap as _FusedSSIMMap
+except (ImportError, OSError):
+    _FusedSSIMMap = None
+
 from .contract import (
     DATASET_SCHEMA,
     RASTERIZER_CONTRACT,
@@ -86,6 +91,7 @@ class ProfileDefinition:
     predicted_alpha_floor: str
     relative_huber_beta: str
     charbonnier_epsilon: str
+    free_space_tail_weight: str
     depth_relative_floor: str
     depth_discontinuity_relative: str
     depth_discontinuity_absolute: str
@@ -249,6 +255,11 @@ _DRAFT_DEFINITION = ProfileDefinition(
         "exact_geometry_supervision_draft",
         "typed_density_evidence",
         "dual_band_surface_shell",
+        "fused_masked_ssim_v1",
+        "sparse_exact_supervision_v1",
+        "basecolor_sh0_v1",
+        "packed_mixed_precision_target_cache_v1",
+        "free_space_tail_regularization_v1",
     ),
     evidence_terms=(
         TERM_RGB_L1,
@@ -331,6 +342,7 @@ _DRAFT_DEFINITION = ProfileDefinition(
     predicted_alpha_floor="0.05",
     relative_huber_beta="0.05",
     charbonnier_epsilon="0.001",
+    free_space_tail_weight="2.0",
     depth_relative_floor="0.0001",
     depth_discontinuity_relative="0.05",
     depth_discontinuity_absolute="0.001",
@@ -476,6 +488,19 @@ def _relative_huber(residual: Tensor, beta: float) -> Tensor:
 def _masked_dssim(
     prediction: Tensor, target: Tensor, mask: Tensor
 ) -> tuple[Tensor, Tensor]:
+    if prediction.is_cuda and _FusedSSIMMap is not None:
+        mask_values = mask.to(prediction.dtype)
+        ssim = _FusedSSIMMap.apply(
+            0.01**2,
+            0.03**2,
+            (prediction * mask_values).unsqueeze(0),
+            (target * mask_values).unsqueeze(0),
+            "same",
+            True,
+        )
+        loss = ((1.0 - ssim) * 0.5).mean(dim=1).squeeze(0).unsqueeze(0)
+        return loss, mask
+
     prediction_batch = prediction.unsqueeze(0)
     target_batch = target.unsqueeze(0)
     mask_batch = mask.unsqueeze(0).to(prediction.dtype)
@@ -911,6 +936,7 @@ class ExactGeometrySupervisionProfile:
         depth_floor = _float(self._definition.depth_relative_floor)
         huber_beta = _float(self._definition.relative_huber_beta)
         charbonnier_epsilon = _float(self._definition.charbonnier_epsilon)
+        free_space_tail_weight = _float(self._definition.free_space_tail_weight)
         if validate_values and (
             surface.rotations.norm(dim=1) <= epsilon
         ).any().item():
@@ -971,7 +997,10 @@ class ExactGeometrySupervisionProfile:
         masks[TERM_COVERAGE] = torch.ones_like(foreground)
         units[TERM_COVERAGE] = "coverage"
 
-        loss_maps[TERM_FREE_SPACE] = render.alpha.clamp_min(0.0)
+        free_space_alpha = render.alpha.clamp_min(0.0)
+        loss_maps[TERM_FREE_SPACE] = (
+            free_space_alpha + free_space_tail_weight * free_space_alpha.square()
+        )
         masks[TERM_FREE_SPACE] = free_space
         units[TERM_FREE_SPACE] = "coverage"
 
@@ -1130,6 +1159,37 @@ class ExactGeometrySupervisionProfile:
             evidence=evidence,
             phase=phase,
             shell_bands=bands,
+            profile_fingerprint=self.fingerprint(asset_extent_meters, total_updates),
+        )
+
+    def evaluate_rgb_fast(
+        self,
+        target: TargetMoments,
+        render_color: Tensor,
+        update: int,
+        total_updates: int,
+        asset_extent_meters: float,
+    ) -> SupervisionResult:
+        phase = self.phase_for_update(update, total_updates)
+        foreground = target.coverage > _float(self._definition.coverage_epsilon)
+        l1_map = (render_color - target.color).abs().mean(dim=0, keepdim=True)
+        dssim_map, dssim_valid = _masked_dssim(
+            render_color, target.color, foreground
+        )
+        l1, _ = _masked_mean(l1_map, foreground, collect_support=False)
+        dssim, _ = _masked_mean(
+            dssim_map, dssim_valid, collect_support=False
+        )
+        total_loss = (
+            l1 * phase.weight(TERM_RGB_L1)
+            + dssim * phase.weight(TERM_RGB_DSSIM)
+        )
+        return SupervisionResult(
+            total_loss=total_loss,
+            diagnostics=(),
+            evidence=None,
+            phase=phase,
+            shell_bands=self.shell_bands(asset_extent_meters),
             profile_fingerprint=self.fingerprint(asset_extent_meters, total_updates),
         )
 

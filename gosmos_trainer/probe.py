@@ -1,9 +1,7 @@
 import hashlib
 import importlib
 import platform
-import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,64 +13,16 @@ from .contract import (
     OUTPUT_PROFILE,
     RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
+    SEED_SET_REFERENCE_SCHEMA,
+    SEED_SET_SCHEMA,
     SUPERVISION_PROFILES,
     sha256_json,
 )
 
-CommandRunner = Callable[[list[str], Path], subprocess.CompletedProcess[str]]
-
-
-def _run(command: list[str], root: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command,
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-    )
-
-
-def _git(command_runner: CommandRunner, root: Path, *arguments: str) -> str:
-    result = command_runner(["git", *arguments], root)
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"git {' '.join(arguments)} failed")
-    return result.stdout.rstrip()
-
-
-def parse_nested_revisions(status: str) -> list[dict[str, str]]:
-    revisions: list[dict[str, str]] = []
-    status_names = {
-        " ": "clean",
-        "-": "uninitialized",
-        "+": "mismatch",
-        "U": "conflict",
-    }
-    for raw_line in status.splitlines():
-        if not raw_line:
-            continue
-        marker = raw_line[0]
-        parts = raw_line[1:].strip().split()
-        if len(parts) < 2:
-            raise RuntimeError(f"Invalid git submodule status line: {raw_line}")
-        revisions.append(
-            {
-                "path": parts[1].replace("\\", "/"),
-                "commit": parts[0],
-                "status": status_names.get(marker, "unknown"),
-            }
-        )
-    return sorted(revisions, key=lambda item: item["path"])
-
-
-def collect_source(root: Path, command_runner: CommandRunner = _run) -> dict[str, Any]:
+def collect_source(root: Path) -> dict[str, Any]:
     return {
-        "remote_url": _git(command_runner, root, "remote", "get-url", "origin"),
-        "commit": _git(command_runner, root, "rev-parse", "HEAD"),
-        "dirty": bool(_git(command_runner, root, "status", "--porcelain")),
-        "nested_revisions": parse_nested_revisions(
-            _git(command_runner, root, "submodule", "status", "--recursive")
-        ),
+        "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+        "content_sha256": _source_content_sha256(root),
     }
 
 
@@ -105,6 +55,7 @@ def collect_environment() -> dict[str, Any]:
             environment["rasterizer_contract"] == RASTERIZER_CONTRACT
         )
         importlib.import_module("gaussian_renderer")
+        importlib.import_module("fused_ssim")
         importlib.import_module("gosmos_trainer.density")
         importlib.import_module("gosmos_trainer.density_torch")
         importlib.import_module("gosmos_trainer.supervision")
@@ -132,6 +83,43 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest().upper()
 
 
+def _source_content_sha256(root: Path) -> str:
+    source_roots = (
+        root / "gosmos_trainer.py",
+        root / "train.py",
+        root / "render.py",
+        root / "gosmos_trainer",
+        root / "arguments",
+        root / "gaussian_renderer",
+        root / "scene",
+        root / "utils",
+        root / "lpipsPyTorch",
+        root / "submodules" / "diff-gaussian-rasterization",
+        root / "submodules" / "simple-knn",
+        root / "submodules" / "fused-ssim",
+    )
+    suffixes = {".py", ".json", ".cu", ".cpp", ".h", ".hpp"}
+    files: set[Path] = set()
+    for source_root in source_roots:
+        if source_root.is_file():
+            files.add(source_root)
+        elif source_root.is_dir():
+            files.update(
+                path
+                for path in source_root.rglob("*")
+                if path.is_file()
+                and path.suffix.lower() in suffixes
+                and "__pycache__" not in path.parts
+            )
+    digest = hashlib.sha256()
+    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        digest.update(relative)
+        digest.update(b"\0")
+        digest.update(bytes.fromhex(_sha256_file(path)))
+    return digest.hexdigest().upper()
+
+
 def build_capabilities(
     root: Path,
     source: dict[str, Any] | None = None,
@@ -144,7 +132,6 @@ def build_capabilities(
     license_value = {
         "file": "LICENSE.md",
         "sha256": _sha256_file(root / "LICENSE.md"),
-        "acknowledgement_required": True,
         "commercial_use_requires_explicit_permission": True,
     }
     contracts = {
@@ -155,6 +142,8 @@ def build_capabilities(
         "density_policies": list(DENSITY_POLICIES),
         "output_profiles": [OUTPUT_PROFILE],
         "checkpoints": [CHECKPOINT_SCHEMA],
+        "initializations": [SEED_SET_REFERENCE_SCHEMA],
+        "seed_sets": [SEED_SET_SCHEMA],
     }
     features = [
         "canonical_request_hash",
@@ -178,6 +167,20 @@ def build_capabilities(
         "bounded_training_hot_path_v1",
         "prepared_density_evidence_v1",
         "process_resource_collector_v2",
+        "versioned_seed_set_initialization_v1",
+        "fixed_capacity_initialization_benchmark_v1",
+        "packed_uint16_target_cache_v1",
+        "packed_mixed_precision_target_cache_v1",
+        "fused_masked_ssim_v1",
+        "batched_cuda_surface_queries_v1",
+        "batched_cuda_density_parent_matching_v1",
+        "batched_initial_tensor_materialization_v1",
+        "sparse_exact_supervision_v1",
+        "basecolor_sh0_v1",
+        "free_space_tail_regularization_v1",
+        "parallel_validated_packed_cache_v1",
+        "texture_gradient_seed_candidates_v1",
+        "scale_aware_projection_frustum_v1",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,

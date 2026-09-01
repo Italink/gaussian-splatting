@@ -4,7 +4,11 @@ from types import SimpleNamespace
 import numpy as np
 
 from gosmos_trainer.dataset import CandidatePool, Camera, ViewRecord, ViewTargets
-from gosmos_trainer.training import _appearance_initialized_pool
+from gosmos_trainer.training import (
+    _appearance_initialized_pool,
+    _candidate_sources,
+    _texture_detail_augmented_pool,
+)
 
 
 def _camera(index: int) -> Camera:
@@ -89,6 +93,98 @@ class AppearanceInitializationTests(unittest.TestCase):
         self.assertEqual(0, observed)
         self.assertEqual(1, train_views)
         np.testing.assert_array_equal(initialized.colors, pool.colors)
+
+    def test_texture_gradient_candidates_attach_to_surface(self) -> None:
+        size = 9
+        coverage = np.ones((size, size), dtype=np.float32)
+        color = np.zeros((size, size, 3), dtype=np.float32)
+        color[:, size // 2 :, :] = 1.0
+        inverse_depth = np.ones((size, size), dtype=np.float32)
+        target = SimpleNamespace(
+            camera=SimpleNamespace(
+                fx=4.0,
+                fy=4.0,
+                cx=size / 2.0,
+                cy=size / 2.0,
+                rotation_rows=np.eye(3, dtype=np.float64),
+                translation=np.zeros(3, dtype=np.float64),
+            ),
+            coverage=coverage,
+            premultiplied_color=color,
+            premultiplied_inverse_depth=inverse_depth,
+        )
+        record = ViewRecord(
+            0, "color.png", "coverage.png", "geometry.png", 1.0, "train"
+        )
+
+        class _SurfaceQuery:
+            @staticmethod
+            def nearest_batch(points):
+                return tuple(
+                    SimpleNamespace(
+                        closest_point=point,
+                        reference_normal=np.array([0.0, 0.0, -1.0]),
+                        triangle_index=index,
+                        barycentric=np.array([0.25, 0.25, 0.5]),
+                        material_index=0,
+                    )
+                    for index, point in enumerate(points)
+                )
+
+        pool = CandidatePool(
+            positions=np.array([[0.0, 0.0, 1.0]]),
+            normals=np.array([[0.0, 0.0, -1.0]]),
+            colors=np.array([[128, 128, 128]], dtype=np.uint8),
+            material_indices=np.zeros(1, dtype=np.int32),
+            priorities=np.ones(1, dtype=np.float64),
+        )
+        dataset = SimpleNamespace(
+            candidates=pool,
+            views=(record,),
+            surface_query=_SurfaceQuery(),
+        )
+
+        (
+            augmented,
+            detail_count,
+            sampled_views,
+            local_spacing_caps,
+        ) = _texture_detail_augmented_pool(
+            dataset,
+            lambda _index: target,
+            pool,
+            None,
+            max_views=1,
+            max_per_view=4,
+        )
+
+        self.assertEqual(1, sampled_views)
+        self.assertGreater(detail_count, 0)
+        self.assertLessEqual(detail_count, 4)
+        self.assertEqual(1 + detail_count, len(augmented.positions))
+        self.assertTrue((augmented.priorities[1:] > augmented.priorities[0]).all())
+        self.assertFalse(augmented.positions.flags.writeable)
+        self.assertTrue(np.isinf(local_spacing_caps[0]))
+        self.assertTrue(np.isfinite(local_spacing_caps[1:]).all())
+        self.assertTrue((local_spacing_caps[1:] > 0.0).all())
+
+    def test_candidate_spacing_cap_bounds_single_detail_seed(self) -> None:
+        pool = CandidatePool(
+            positions=np.array([[0.0, 0.0, 1.0]]),
+            normals=np.array([[0.0, 0.0, -1.0]]),
+            colors=np.array([[128, 128, 128]], dtype=np.uint8),
+            material_indices=np.zeros(1, dtype=np.int32),
+            priorities=np.ones(1, dtype=np.float64),
+        )
+
+        sources = _candidate_sources(
+            pool,
+            None,
+            np.asarray([2.0e-4], dtype=np.float64),
+        )
+
+        self.assertEqual(1, len(sources))
+        self.assertAlmostEqual(2.0e-4, sources[0].local_spacing_meters)
 
 
 if __name__ == "__main__":

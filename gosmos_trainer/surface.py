@@ -3,6 +3,7 @@ from __future__ import annotations
 import heapq
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -104,6 +105,41 @@ def _closest_point_triangle(
     return closest, barycentric, float(np.dot(point - closest, point - closest))
 
 
+def _triangle_distance_squared_torch(
+    points: Any, triangle_vertices: Any, torch: Any
+) -> Any:
+    a = triangle_vertices[None, :, 0]
+    b = triangle_vertices[None, :, 1]
+    c = triangle_vertices[None, :, 2]
+    point = points[:, None]
+    ab = b - a
+    ac = c - a
+    ap = point - a
+
+    d00 = (ab * ab).sum(dim=-1)
+    d01 = (ab * ac).sum(dim=-1)
+    d11 = (ac * ac).sum(dim=-1)
+    d20 = (ap * ab).sum(dim=-1)
+    d21 = (ap * ac).sum(dim=-1)
+    denominator = d00 * d11 - d01 * d01
+    v = (d11 * d20 - d01 * d21) / denominator
+    w = (d00 * d21 - d01 * d20) / denominator
+    inside = (v >= 0.0) & (w >= 0.0) & (v + w <= 1.0)
+    normal = torch.linalg.cross(ab, ac, dim=-1)
+    plane_numerator = (ap * normal).sum(dim=-1)
+    plane_distance = plane_numerator.square() / normal.square().sum(dim=-1)
+    best = torch.where(inside, plane_distance, torch.inf)
+
+    for start, delta in ((a, ab), (b, c - b), (c, a - c)):
+        offset = point - start
+        parameter = (
+            (offset * delta).sum(dim=-1) / delta.square().sum(dim=-1)
+        ).clamp(0.0, 1.0)
+        residual = offset - parameter[..., None] * delta
+        best = torch.minimum(best, residual.square().sum(dim=-1))
+    return best
+
+
 class SurfaceQuery:
     def __init__(self, mesh: SurfaceMesh, leaf_size: int = 8):
         if leaf_size < 1:
@@ -117,6 +153,7 @@ class SurfaceQuery:
         self._leaf_size = leaf_size
         self._nodes: list[_BvhNode] = []
         self._root = self._build(tuple(range(len(self.mesh.triangles))))
+        self._torch_triangle_vertices: dict[str, Any] = {}
 
     def _validate_mesh(self) -> None:
         vertices = np.asarray(self.mesh.vertices)
@@ -282,3 +319,108 @@ class SurfaceQuery:
                 "Surface query batch must have shape [N,3] with finite values"
             )
         return tuple(self.nearest(point) for point in values)
+
+    def nearest_batch_accelerated(
+        self,
+        points: np.ndarray,
+        torch: Any,
+        *,
+        device: Any = "cuda",
+        chunk_size: int = 1024,
+        candidate_count: int = 4,
+    ) -> tuple[SurfaceQueryResult, ...]:
+        values = np.asarray(points, dtype=np.float64)
+        if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+            raise ValueError(
+                "Surface query batch must have shape [N,3] with finite values"
+            )
+        if chunk_size < 1 or candidate_count < 1:
+            raise ValueError("Accelerated Surface query settings must be positive")
+        if len(values) == 0:
+            return ()
+        resolved_device = torch.device(device)
+        if resolved_device.type != "cuda" or not torch.cuda.is_available():
+            return self.nearest_batch(values)
+
+        cache_key = str(resolved_device)
+        triangle_vertices = self._torch_triangle_vertices.get(cache_key)
+        if triangle_vertices is None:
+            triangle_vertices = torch.tensor(
+                self._triangle_vertices,
+                dtype=torch.float32,
+                device=resolved_device,
+            )
+            self._torch_triangle_vertices[cache_key] = triangle_vertices
+        point_tensor = torch.tensor(
+            values, dtype=torch.float32, device=resolved_device
+        )
+        candidate_count = min(candidate_count, len(self._triangle_vertices))
+        best_distance = torch.full(
+            (len(values), candidate_count),
+            torch.inf,
+            dtype=torch.float32,
+            device=resolved_device,
+        )
+        best_index = torch.full(
+            (len(values), candidate_count),
+            len(self._triangle_vertices),
+            dtype=torch.int64,
+            device=resolved_device,
+        )
+        with torch.inference_mode():
+            for start in range(0, len(self._triangle_vertices), chunk_size):
+                distances = _triangle_distance_squared_torch(
+                    point_tensor,
+                    triangle_vertices[start : start + chunk_size],
+                    torch,
+                )
+                count = min(candidate_count, distances.shape[1])
+                chunk_distance, chunk_index = torch.topk(
+                    distances,
+                    count,
+                    dim=1,
+                    largest=False,
+                    sorted=True,
+                )
+                if count < candidate_count:
+                    padding = candidate_count - count
+                    chunk_distance = torch.nn.functional.pad(
+                        chunk_distance, (0, padding), value=torch.inf
+                    )
+                    chunk_index = torch.nn.functional.pad(
+                        chunk_index,
+                        (0, padding),
+                        value=len(self._triangle_vertices) - start,
+                    )
+                merged_distance = torch.cat((best_distance, chunk_distance), dim=1)
+                merged_index = torch.cat((best_index, chunk_index + start), dim=1)
+                best_distance, order = torch.topk(
+                    merged_distance,
+                    candidate_count,
+                    dim=1,
+                    largest=False,
+                    sorted=True,
+                )
+                best_index = merged_index.gather(1, order)
+            candidate_indices = best_index.cpu().numpy()
+
+        results = []
+        for point, indices in zip(values, candidate_indices):
+            best_result = None
+            best_squared = math.inf
+            best_triangle_index = len(self.mesh.triangles)
+            for triangle_index in sorted(set(int(value) for value in indices)):
+                result, distance_squared = self._result(point, triangle_index)
+                if self._is_better(
+                    distance_squared,
+                    triangle_index,
+                    best_squared,
+                    best_triangle_index,
+                ):
+                    best_result = result
+                    best_squared = distance_squared
+                    best_triangle_index = triangle_index
+            if best_result is None:
+                raise RuntimeError("Accelerated Surface query found no triangle")
+            results.append(best_result)
+        return tuple(results)

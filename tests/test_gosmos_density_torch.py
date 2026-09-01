@@ -141,8 +141,8 @@ def _snapshot_and_plan():
     torch is not None and torch.cuda.is_available(), "CUDA is required"
 )
 class DensityTorchIntegrationTests(unittest.TestCase):
-    def _model(self, snapshot):
-        model = GaussianModel(3)
+    def _model(self, snapshot, max_sh_degree=3):
+        model = GaussianModel(max_sh_degree)
         metadata = install_initial_snapshot(
             model,
             snapshot,
@@ -159,7 +159,9 @@ class DensityTorchIntegrationTests(unittest.TestCase):
         model.optimizer.zero_grad(set_to_none=True)
         return model, metadata
 
-    def _compact_gradient_plan(self, snapshot, parent, footprint):
+    def _compact_gradient_plan(
+        self, snapshot, parent, footprint, *, max_sh_degree=3
+    ):
         policy = load_density_policy(DENSITY_POLICY)
         observations = []
         for gaussian in snapshot.gaussians:
@@ -198,7 +200,35 @@ class DensityTorchIntegrationTests(unittest.TestCase):
             DensityPhase(JOINT_ALLOCATION, True, True),
             BudgetEnvelope(3, 4),
             cycle=snapshot.cycle,
+            max_sh_degree=max_sh_degree,
         )
+
+    def test_compact_gradient_growth_supports_basecolor_sh0(self):
+        policy = load_density_policy(DENSITY_POLICY)
+        pool = CandidatePool(
+            positions=np.asarray(
+                [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]], dtype=np.float64
+            ),
+            normals=np.asarray([[0.0, 0.0, 1.0]] * 2, dtype=np.float64),
+            colors=np.asarray([[0, 0, 0], [255, 255, 255]], dtype=np.uint8),
+            material_indices=np.zeros(2, dtype=np.int64),
+            priorities=np.asarray([0.5, 0.5], dtype=np.float64),
+        )
+        snapshot = replace(
+            policy.initialize(pool, BudgetEnvelope(2, 3), max_sh_degree=0), cycle=3
+        )
+        parent = snapshot.gaussians[0]
+        compact = self._compact_gradient_plan(
+            snapshot, parent, 32.0, max_sh_degree=0
+        )
+        model, metadata = self._model(snapshot, max_sh_degree=0)
+
+        final_metadata = density_torch_module.apply_compact_plan_to_gaussian_model(
+            model, metadata, compact
+        )
+
+        self.assertEqual(compact.active_after, len(final_metadata))
+        self.assertEqual((compact.active_after, 0, 3), model._features_rest.shape)
 
     def test_real_model_apply_migrates_optimizer_rows_and_round_trips_snapshot(self):
         snapshot, plan = _snapshot_and_plan()
@@ -227,7 +257,7 @@ class DensityTorchIntegrationTests(unittest.TestCase):
             final_ids, [item.metadata.stable_id for item in restored.gaussians]
         )
 
-    def test_compact_growth_apply_inherits_parent_appearance_and_zeros_new_moments(self):
+    def test_compact_growth_apply_uses_source_color_and_inherits_other_appearance(self):
         snapshot, _ = _snapshot_and_plan()
         policy = load_density_policy(DENSITY_POLICY)
         observations = []
@@ -287,6 +317,10 @@ class DensityTorchIntegrationTests(unittest.TestCase):
         parent_dc = model._features_dc[parent_index].detach().clone()
         parent_rest = model._features_rest[parent_index].detach().clone()
         parent_opacity = model._opacity[parent_index].detach().clone()
+        source_dc = torch.tensor(
+            compact.mutations[0].outputs[0].state.trainable.sh_dc,
+            device="cuda",
+        ).reshape_as(parent_dc)
 
         final_metadata = density_torch_module.apply_compact_plan_to_gaussian_model(
             model, metadata, compact
@@ -298,7 +332,8 @@ class DensityTorchIntegrationTests(unittest.TestCase):
             for index, item in enumerate(final_metadata)
             if item.stable_id == output_id
         )
-        torch.testing.assert_close(model._features_dc[output_index], parent_dc)
+        torch.testing.assert_close(model._features_dc[output_index], source_dc)
+        self.assertFalse(torch.equal(model._features_dc[output_index], parent_dc))
         torch.testing.assert_close(model._features_rest[output_index], parent_rest)
         torch.testing.assert_close(model._opacity[output_index], parent_opacity)
         torch.testing.assert_close(

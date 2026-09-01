@@ -8,7 +8,8 @@ import os
 import struct
 import zlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -156,6 +157,15 @@ class ViewTargets:
 
 
 @dataclass(frozen=True)
+class PackedViewTargets:
+    record: ViewRecord
+    camera: Camera
+    color: np.ndarray
+    coverage: np.ndarray
+    geometry: np.ndarray
+
+
+@dataclass(frozen=True)
 class GosmosDataset:
     root: Path
     dataset_sha256: str
@@ -170,6 +180,9 @@ class GosmosDataset:
     surface: SurfaceMesh
     surface_query: SurfaceQuery
     candidates: CandidatePool
+    _packed_view_cache: dict[int, PackedViewTargets] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def load_view(self, camera_index: int) -> ViewTargets:
         if not 0 <= camera_index < len(self.views):
@@ -179,6 +192,25 @@ class GosmosDataset:
             raise RuntimeError("Dataset view ordering invariant failed")
         return _decode_view(
             self.root, record, self.cameras[camera_index], self.width, self.height
+        )
+
+    def load_packed_view(self, camera_index: int) -> PackedViewTargets:
+        if not 0 <= camera_index < len(self.views):
+            raise IndexError("Camera index is outside the Dataset")
+        record = self.views[camera_index]
+        if record.camera_index != camera_index:
+            raise RuntimeError("Dataset view ordering invariant failed")
+        if self._packed_view_cache is not None:
+            cached = self._packed_view_cache.pop(camera_index, None)
+            if cached is not None:
+                return cached
+        return _decode_packed_view(
+            self.root,
+            record,
+            self.cameras[camera_index],
+            self.width,
+            self.height,
+            validate=False,
         )
 
     def views_for_split(self, split: str) -> tuple[ViewRecord, ...]:
@@ -796,8 +828,8 @@ def _load_surface(root: Path, material_count: int) -> SurfaceMesh:
     return SurfaceMesh(vertices, normals, colors, triangles, material_indices)
 
 
-def _load_candidates(root: Path, material_count: int) -> CandidatePool:
-    path = root / "initial_points.ply"
+def load_candidate_pool(path: Path, material_count: int) -> CandidatePool:
+    path = path.resolve()
     lines, end_header = _read_ply_lines(path, CANDIDATE_SCHEMA)
     expected_properties = [
         "property double x",
@@ -857,6 +889,10 @@ def _load_candidates(root: Path, material_count: int) -> CandidatePool:
     return CandidatePool(positions, normals, colors, material_indices, priorities)
 
 
+def _load_candidates(root: Path, material_count: int) -> CandidatePool:
+    return load_candidate_pool(root / "initial_points.ply", material_count)
+
+
 def derive_view_split(index: int, count: int) -> str:
     if count <= 0 or index < 0 or index >= count:
         raise ValueError("View split index/count are invalid")
@@ -870,9 +906,15 @@ def derive_view_split(index: int, count: int) -> str:
     return "train"
 
 
-def _decode_view(
-    root: Path, record: ViewRecord, camera: Camera, width: int, height: int
-) -> ViewTargets:
+def _decode_packed_view(
+    root: Path,
+    record: ViewRecord,
+    camera: Camera,
+    width: int,
+    height: int,
+    *,
+    validate: bool,
+) -> PackedViewTargets:
     color_raw = _decode_png16(
         _resolve_artifact(root, record.color_path), 4, width, height
     )
@@ -882,44 +924,79 @@ def _decode_view(
     geometry_raw = _decode_png16(
         _resolve_artifact(root, record.geometry_path), 4, width, height
     )
-    if not np.array_equal(color_raw[..., 3], coverage_raw):
+    if validate and not np.array_equal(color_raw[..., 3], coverage_raw):
         _fail(
             "dataset_invalid",
             f"View {record.camera_index} color alpha and Coverage differ",
         )
-    unit = 1.0 / 65535.0
-    coverage = coverage_raw.astype(np.float32) * unit
-    premultiplied_color = color_raw[..., :3].astype(np.float32) * unit
-    premultiplied_normal = geometry_raw[..., :3].astype(np.float32) * (2.0 * unit) - 1.0
-    premultiplied_inverse_depth = (
-        geometry_raw[..., 3].astype(np.float32) * unit * record.inverse_depth_scale
-    )
     free_space = coverage_raw == 0
     foreground = ~free_space
-    if (color_raw[..., :3][free_space] != 0).any() or (
-        geometry_raw[..., 3][free_space] != 0
-    ).any():
+    if validate and (
+        (color_raw[..., :3][free_space] != 0).any()
+        or (geometry_raw[..., 3][free_space] != 0).any()
+    ):
         _fail(
             "dataset_invalid",
             f"View {record.camera_index} violates exact C=0 free-space semantics",
         )
-    premultiplied_normal[free_space] = 0.0
-    tolerance = 4.0 * unit
-    if (premultiplied_color > coverage[..., None] + tolerance).any():
+    if validate and (
+        color_raw[..., :3].astype(np.uint32)
+        > coverage_raw[..., None].astype(np.uint32) + 4
+    ).any():
         _fail(
             "dataset_invalid",
             f"View {record.camera_index} color is not premultiplied by Coverage",
         )
-    if (geometry_raw[..., 3][foreground] == 0).any():
+    if validate and (geometry_raw[..., 3][foreground] == 0).any():
         _fail(
             "dataset_coordinate_invalid",
             f"View {record.camera_index} foreground has non-positive inverse-Z",
         )
-    if (np.linalg.norm(premultiplied_normal, axis=2) > coverage + tolerance).any():
-        _fail(
-            "dataset_invalid",
-            f"View {record.camera_index} normal moment exceeds Coverage",
+    if validate:
+        unit = 1.0 / 65535.0
+        coverage = coverage_raw.astype(np.float32) * unit
+        premultiplied_normal = (
+            geometry_raw[..., :3].astype(np.float32) * (2.0 * unit) - 1.0
         )
+        premultiplied_normal[free_space] = 0.0
+        if (
+            np.linalg.norm(premultiplied_normal, axis=2)
+            > coverage + 4.0 * unit
+        ).any():
+            _fail(
+                "dataset_invalid",
+                f"View {record.camera_index} normal moment exceeds Coverage",
+            )
+    color = color_raw[..., :3]
+    for value in (color, coverage_raw, geometry_raw):
+        value.setflags(write=False)
+    return PackedViewTargets(
+        record,
+        camera,
+        color,
+        coverage_raw,
+        geometry_raw,
+    )
+
+
+def _decode_view(
+    root: Path, record: ViewRecord, camera: Camera, width: int, height: int
+) -> ViewTargets:
+    packed = _decode_packed_view(
+        root, record, camera, width, height, validate=True
+    )
+    unit = 1.0 / 65535.0
+    coverage = packed.coverage.astype(np.float32) * unit
+    premultiplied_color = packed.color.astype(np.float32) * unit
+    premultiplied_normal = (
+        packed.geometry[..., :3].astype(np.float32) * (2.0 * unit) - 1.0
+    )
+    premultiplied_inverse_depth = (
+        packed.geometry[..., 3].astype(np.float32)
+        * unit
+        * record.inverse_depth_scale
+    )
+    premultiplied_normal[packed.coverage == 0] = 0.0
     for value in (
         coverage,
         premultiplied_color,
@@ -964,7 +1041,10 @@ def _dataset_hash_surface(
 
 
 def load_dataset(
-    path: Path | str, expected_schema: str = DATASET_SCHEMA
+    path: Path | str,
+    expected_schema: str = DATASET_SCHEMA,
+    *,
+    cache_packed_splits: frozenset[str] = frozenset(),
 ) -> GosmosDataset:
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
@@ -1139,6 +1219,36 @@ def load_dataset(
         surface_query = SurfaceQuery(surface)
     except ValueError as error:
         _fail("dataset_invalid", f"surface.ply is invalid: {error}")
+    unknown_cache_splits = cache_packed_splits - {
+        "train",
+        "calibration",
+        "acceptance",
+    }
+    if unknown_cache_splits:
+        _fail(
+            "dataset_invalid",
+            f"Unknown packed cache splits: {', '.join(sorted(unknown_cache_splits))}",
+        )
+    packed_cache: dict[int, PackedViewTargets] = {}
+
+    def validate_view(camera_index: int) -> PackedViewTargets:
+        return _decode_packed_view(
+            root,
+            view_tuple[camera_index],
+            cameras[camera_index],
+            width,
+            height,
+            validate=True,
+        )
+
+    worker_count = min(4, len(view_tuple))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        for camera_index, packed in enumerate(
+            executor.map(validate_view, range(len(view_tuple)))
+        ):
+            if view_tuple[camera_index].split in cache_packed_splits:
+                packed_cache[camera_index] = packed
+
     dataset = GosmosDataset(
         root,
         dataset_hash,
@@ -1153,7 +1263,6 @@ def load_dataset(
         surface,
         surface_query,
         candidates,
+        packed_cache or None,
     )
-    for camera_index in range(len(view_tuple)):
-        dataset.load_view(camera_index)
     return dataset

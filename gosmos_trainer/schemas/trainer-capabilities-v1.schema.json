@@ -9,7 +9,12 @@
     "capability_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
     "source": {
       "type": "object",
-      "required": ["remote_url", "commit", "dirty", "nested_revisions"]
+      "additionalProperties": false,
+      "required": ["id", "content_sha256"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "content_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"}
+      }
     },
     "environment": {
       "type": "object",
@@ -18,20 +23,29 @@
     "contracts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["requests", "datasets", "supervision_profiles", "density_policies", "output_profiles", "checkpoints"],
+      "required": ["requests", "datasets", "rasterizers", "supervision_profiles", "density_policies", "output_profiles", "checkpoints", "initializations", "seed_sets"],
       "properties": {
         "requests": {"type": "array", "items": {"type": "string"}},
         "datasets": {"type": "array", "items": {"type": "string"}},
+        "rasterizers": {"type": "array", "items": {"type": "string"}},
         "supervision_profiles": {"type": "array", "items": {"type": "string"}},
         "density_policies": {"type": "array", "items": {"type": "string"}},
         "output_profiles": {"type": "array", "items": {"type": "string"}},
-        "checkpoints": {"type": "array", "items": {"type": "string"}}
+        "checkpoints": {"type": "array", "items": {"type": "string"}},
+        "initializations": {"type": "array", "items": {"type": "string"}},
+        "seed_sets": {"type": "array", "items": {"type": "string"}}
       }
     },
     "features": {"type": "array", "items": {"type": "string"}},
     "license": {
       "type": "object",
-      "required": ["file", "sha256", "acknowledgement_required", "commercial_use_requires_explicit_permission"]
+      "additionalProperties": false,
+      "required": ["file", "sha256", "commercial_use_requires_explicit_permission"],
+      "properties": {
+        "file": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
+        "commercial_use_requires_explicit_permission": {"type": "boolean"}
+      }
     },
     "ready": {"type": "boolean"}
   }

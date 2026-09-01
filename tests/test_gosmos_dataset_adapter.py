@@ -41,7 +41,10 @@ def make_capabilities() -> dict:
     return {
         "schema": CAPABILITIES_SCHEMA,
         "capability_sha256": "A" * 64,
-        "source": {"commit": "0123456789abcdef", "nested_revisions": []},
+        "source": {
+            "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+            "content_sha256": "C" * 64,
+        },
         "license": {"sha256": "B" * 64},
         "contracts": {
             "requests": [REQUEST_SCHEMA],
@@ -60,10 +63,10 @@ def make_request(dataset_path: Path) -> dict:
         "job_id": "00000000-0000-0000-0000-000000000001",
         "trainer_fingerprint": {
             "schema": "gosmos-trainer-fingerprint/v1",
-            "commit": "0123456789abcdef",
+            "source_id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+            "content_sha256": "C" * 64,
             "capability_sha256": "A" * 64,
             "license_sha256": "B" * 64,
-            "nested_revisions": [],
         },
         "dataset": {"schema": DATASET_SCHEMA, "path": str(dataset_path)},
         "output": {
@@ -79,7 +82,6 @@ def make_request(dataset_path: Path) -> dict:
             "budget": {"target": 100, "peak": 110},
         },
         "resume": {"checkpoint": None, "compatibility": CHECKPOINT_SCHEMA},
-        "license": {"acknowledged": True},
         "extensions": {},
     }
     document["request_sha256"] = request_sha256(document)
@@ -116,6 +118,12 @@ class DatasetAdapterTests(unittest.TestCase):
             atol=2.0 / 65535.0,
             rtol=0.0,
         )
+        packed = first.load_packed_view(0)
+        self.assertEqual(np.uint16, packed.color.dtype)
+        self.assertEqual((2, 2, 3), packed.color.shape)
+        self.assertEqual((2, 2), packed.coverage.shape)
+        self.assertEqual((2, 2, 4), packed.geometry.shape)
+        self.assertTrue((packed.coverage == 65535).all())
         repeated = second.load_view(0)
         np.testing.assert_array_equal(targets.coverage, repeated.coverage)
         np.testing.assert_array_equal(
@@ -145,6 +153,29 @@ class DatasetAdapterTests(unittest.TestCase):
             tuple(index for index, split in enumerate(first) if split == "calibration"),
         )
         self.assertEqual(12, sum(split == "train" for split in first))
+
+    def test_validated_packed_train_view_is_consumed_before_redecode(self) -> None:
+        dataset = load_dataset(
+            DATASET_FIXTURE,
+            cache_packed_splits=frozenset({"train"}),
+        )
+
+        self.assertEqual({0}, set(dataset._packed_view_cache or {}))
+        cached = dataset.load_packed_view(0)
+        self.assertEqual({}, dataset._packed_view_cache)
+        decoded = dataset.load_packed_view(0)
+        np.testing.assert_array_equal(cached.color, decoded.color)
+        np.testing.assert_array_equal(cached.coverage, decoded.coverage)
+        np.testing.assert_array_equal(cached.geometry, decoded.geometry)
+
+    def test_unknown_packed_cache_split_is_rejected(self) -> None:
+        with self.assertRaises(ContractError) as raised:
+            load_dataset(
+                DATASET_FIXTURE,
+                cache_packed_splits=frozenset({"unknown"}),
+            )
+
+        self.assertEqual("dataset_invalid", raised.exception.code)
 
     def test_png_moment_fixture_preserves_free_space_bias_and_inverse_z(self) -> None:
         dataset = load_dataset(DATASET_FIXTURE)
@@ -263,10 +294,8 @@ class DatasetAdapterTests(unittest.TestCase):
         capabilities = build_capabilities(
             repository,
             source={
-                "commit": "test",
-                "nested_revisions": [],
-                "remote_url": "test",
-                "dirty": False,
+                "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+                "content_sha256": "C" * 64,
             },
             environment={"imports_ok": True, "cuda_available": True, "smoke_ok": True},
         )
@@ -298,6 +327,7 @@ class DatasetAdapterTests(unittest.TestCase):
         )
         self.assertIn("atomic_mutation_plan_v1", capabilities["features"])
         self.assertIn("controlled_benchmark_variants_v1", capabilities["features"])
+        self.assertIn("scale_aware_projection_frustum_v1", capabilities["features"])
 
     def test_cli_validates_native_dataset_and_never_falls_back_to_colmap(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -355,10 +385,8 @@ class DatasetAdapterTests(unittest.TestCase):
         capabilities = build_capabilities(
             repository,
             source={
-                "commit": "training-smoke",
-                "nested_revisions": [],
-                "remote_url": "test",
-                "dirty": False,
+                "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+                "content_sha256": "C" * 64,
             },
             environment=environment,
         )
@@ -370,10 +398,10 @@ class DatasetAdapterTests(unittest.TestCase):
             document["training"]["budget"] = {"target": 1, "peak": 1}
             document["trainer_fingerprint"] = {
                 "schema": "gosmos-trainer-fingerprint/v1",
-                "commit": capabilities["source"]["commit"],
+                "source_id": capabilities["source"]["id"],
+                "content_sha256": capabilities["source"]["content_sha256"],
                 "capability_sha256": capabilities["capability_sha256"],
                 "license_sha256": capabilities["license"]["sha256"],
-                "nested_revisions": capabilities["source"]["nested_revisions"],
             }
             document["request_sha256"] = request_sha256(document)
             request_path = root / "request.json"

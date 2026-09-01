@@ -3,7 +3,7 @@
   "$id": "gosmos-trainer-request/v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "request_sha256", "job_id", "trainer_fingerprint", "dataset", "output", "training", "resume", "license", "extensions"],
+  "required": ["schema", "request_sha256", "job_id", "trainer_fingerprint", "dataset", "output", "training", "resume", "extensions"],
   "properties": {
     "schema": {"const": "gosmos-trainer-request/v1"},
     "request_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
@@ -11,13 +11,13 @@
     "trainer_fingerprint": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema", "commit", "capability_sha256", "license_sha256", "nested_revisions"],
+      "required": ["schema", "source_id", "content_sha256", "capability_sha256", "license_sha256"],
       "properties": {
         "schema": {"const": "gosmos-trainer-fingerprint/v1"},
-        "commit": {"type": "string", "minLength": 1},
+        "source_id": {"type": "string", "minLength": 1},
+        "content_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
         "capability_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
-        "license_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
-        "nested_revisions": {"type": "array"}
+        "license_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"}
       }
     },
     "dataset": {
@@ -68,12 +68,20 @@
         "compatibility": {"type": "string", "minLength": 1}
       }
     },
-    "license": {
+    "extensions": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["acknowledged"],
-      "properties": {"acknowledged": {"const": true}}
-    },
-    "extensions": {"type": "object"}
+      "properties": {
+        "initialization": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema", "path", "sha256"],
+          "properties": {
+            "schema": {"const": "gosmos-seed-set-reference/v1"},
+            "path": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^[0-9A-Fa-f]{64}$"}
+          }
+        }
+      }
+    }
   }
 }

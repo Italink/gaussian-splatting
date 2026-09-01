@@ -116,6 +116,8 @@ _LEGACY_DEFINITION = replace(
 LEGACY_SCREEN_GRADIENT_THRESHOLD = "0.0002"
 SOURCE_SCREEN_GRADIENT_THRESHOLD = "0.0008"
 LEGACY_SPLIT_SCALE_DIVISOR = "1.6"
+ACCELERATED_NEAREST_MAX_DEMANDS = 8192
+ACCELERATED_NEAREST_CANDIDATE_COUNT = 16
 
 
 @dataclass(frozen=True)
@@ -350,6 +352,7 @@ class MutationPlan:
 class CompactMutationOutput:
     state: GaussianState
     inherit_appearance_from: str | None
+    initialize_base_color_from_source: bool = False
     inherit_geometry_from: str | None = None
     geometry_scale_divisor: float = 1.0
     geometry_tangent_offset_ratio: float = 0.0
@@ -387,9 +390,27 @@ def _compact_mutation_document(
     outputs = []
     for output in mutation.outputs:
         trainable = output.state.trainable
+        metadata = output.state.metadata
+        anchor = metadata.anchor
         document = {
-            "metadata": asdict(output.state.metadata),
+            "metadata": {
+                "stable_id": metadata.stable_id,
+                "lineage": metadata.lineage,
+                "anchor": {
+                    "source_id": anchor.source_id,
+                    "position": anchor.position,
+                    "normal": anchor.normal,
+                    "material_index": anchor.material_index,
+                },
+                "priority": metadata.priority,
+                "born_cycle": metadata.born_cycle,
+                "cooldown_until_cycle": metadata.cooldown_until_cycle,
+                "grace_until_cycle": metadata.grace_until_cycle,
+            },
             "inherit_appearance_from": output.inherit_appearance_from,
+            "initialize_base_color_from_source": (
+                output.initialize_base_color_from_source
+            ),
             "inherit_geometry_from": output.inherit_geometry_from,
             "geometry_scale_divisor": output.geometry_scale_divisor,
             "geometry_tangent_offset_ratio": output.geometry_tangent_offset_ratio,
@@ -400,6 +421,8 @@ def _compact_mutation_document(
                 "sh_rest": trainable.sh_rest,
                 "opacity_logit": trainable.opacity_logit,
             }
+        elif output.initialize_base_color_from_source:
+            document["source_base_color_sh_dc"] = trainable.sh_dc
         if output.inherit_geometry_from is None:
             document["geometry"] = {
                 "position": trainable.position,
@@ -702,13 +725,51 @@ class _AnchorSpatialIndex:
         search_radius: float,
     ):
         self._metadata = metadata
+        self._positions = tuple(item.anchor.position for item in metadata)
+        self._stable_ids = tuple(item.stable_id for item in metadata)
         self._search_radius = search_radius
+        self._search_radius_squared = search_radius * search_radius
         self._cell_size = max(search_radius * 0.25, 1.0e-6)
         self._max_ring = max(1, int(math.ceil(search_radius / self._cell_size)))
+        self._ring_offsets = tuple(
+            tuple(
+                (offset_x, offset_y, offset_z)
+                for offset_x in range(-ring, ring + 1)
+                for offset_y in range(-ring, ring + 1)
+                for offset_z in range(-ring, ring + 1)
+                if max(abs(offset_x), abs(offset_y), abs(offset_z)) == ring
+            )
+            for ring in range(self._max_ring + 1)
+        )
+        self._buckets: dict[tuple[int, int, int], list[int]] | None = None
+        self._unique_positions: tuple[tuple[float, float, float], ...] | None = None
+        self._unique_groups: tuple[tuple[int, ...], ...] | None = None
+
+    def _ensure_buckets(self) -> dict[tuple[int, int, int], list[int]]:
+        if self._buckets is not None:
+            return self._buckets
         self._buckets: dict[tuple[int, int, int], list[int]] = {}
-        for index, item in enumerate(metadata):
+        for index, item in enumerate(self._metadata):
             cell = self._cell(item.anchor.position)
             self._buckets.setdefault(cell, []).append(index)
+        return self._buckets
+
+    def _ensure_unique_groups(
+        self,
+    ) -> tuple[
+        tuple[tuple[float, float, float], ...], tuple[tuple[int, ...], ...]
+    ]:
+        if self._unique_positions is not None and self._unique_groups is not None:
+            return self._unique_positions, self._unique_groups
+        groups: dict[tuple[float, float, float], list[int]] = {}
+        for index, position in enumerate(self._positions):
+            groups.setdefault(position, []).append(index)
+        self._unique_positions = tuple(groups)
+        self._unique_groups = tuple(
+            tuple(sorted(indices, key=lambda index: self._stable_ids[index]))
+            for indices in groups.values()
+        )
+        return self._unique_positions, self._unique_groups
 
     def _cell(
         self, position: tuple[float, float, float]
@@ -722,54 +783,160 @@ class _AnchorSpatialIndex:
         position: tuple[float, float, float],
         excluded_ids: set[str],
     ) -> int | None:
-        point = np.asarray(position, dtype=np.float64)
+        buckets = self._ensure_buckets()
         base = self._cell(position)
         best_index = None
-        best_distance = math.inf
-        for ring in range(self._max_ring + 1):
-            for offset_x in range(-ring, ring + 1):
-                for offset_y in range(-ring, ring + 1):
-                    for offset_z in range(-ring, ring + 1):
-                        if max(abs(offset_x), abs(offset_y), abs(offset_z)) != ring:
-                            continue
-                        cell = (
-                            base[0] + offset_x,
-                            base[1] + offset_y,
-                            base[2] + offset_z,
-                        )
-                        for index in self._buckets.get(cell, ()):
-                            item = self._metadata[index]
-                            if item.stable_id in excluded_ids:
-                                continue
-                            distance = float(
-                                np.linalg.norm(
-                                    point
-                                    - np.asarray(item.anchor.position, dtype=np.float64)
-                                )
-                            )
-                            if distance > self._search_radius:
-                                continue
-                            if best_index is None or (
-                                distance,
-                                item.stable_id,
-                            ) < (
-                                best_distance,
-                                self._metadata[best_index].stable_id,
-                            ):
-                                best_index = index
-                                best_distance = distance
+        best_distance_squared = math.inf
+        point_x, point_y, point_z = position
+        for ring, offsets in enumerate(self._ring_offsets):
+            for offset_x, offset_y, offset_z in offsets:
+                cell = (
+                    base[0] + offset_x,
+                    base[1] + offset_y,
+                    base[2] + offset_z,
+                )
+                for index in buckets.get(cell, ()):
+                    stable_id = self._stable_ids[index]
+                    if stable_id in excluded_ids:
+                        continue
+                    candidate_x, candidate_y, candidate_z = self._positions[index]
+                    delta_x = point_x - candidate_x
+                    delta_y = point_y - candidate_y
+                    delta_z = point_z - candidate_z
+                    distance_squared = (
+                        delta_x * delta_x
+                        + delta_y * delta_y
+                        + delta_z * delta_z
+                    )
+                    if distance_squared > self._search_radius_squared:
+                        continue
+                    if best_index is None or (
+                        distance_squared,
+                        stable_id,
+                    ) < (
+                        best_distance_squared,
+                        self._stable_ids[best_index],
+                    ):
+                        best_index = index
+                        best_distance_squared = distance_squared
             if best_index is not None:
                 minimum_outside_distance = min(
                     min(
-                        point[axis]
+                        position[axis]
                         - (base[axis] - ring) * self._cell_size,
-                        (base[axis] + ring + 1) * self._cell_size - point[axis],
+                        (base[axis] + ring + 1) * self._cell_size - position[axis],
                     )
                     for axis in range(3)
                 )
-                if best_distance <= minimum_outside_distance:
+                if best_distance_squared <= minimum_outside_distance**2:
                     break
         return best_index
+
+    def nearest_vectorized(
+        self,
+        position: tuple[float, float, float],
+        excluded_ids: set[str],
+    ) -> int | None:
+        unique_positions, unique_groups = self._ensure_unique_groups()
+        point = np.asarray(position, dtype=np.float64)
+        anchors = np.asarray(unique_positions, dtype=np.float64)
+        distance_squared = np.square(anchors - point).sum(axis=1)
+        order = np.argsort(distance_squared, kind="stable")
+        best = None
+        best_distance_squared = math.inf
+        for group_index in order:
+            distance = float(distance_squared[group_index])
+            if distance > self._search_radius_squared or distance > best_distance_squared:
+                break
+            for metadata_index in unique_groups[int(group_index)]:
+                stable_id = self._stable_ids[metadata_index]
+                if stable_id in excluded_ids:
+                    continue
+                candidate = (distance, stable_id, metadata_index)
+                if best is None or candidate < best:
+                    best = candidate
+                break
+            if best is not None:
+                best_distance_squared = best[0]
+        return None if best is None else best[2]
+
+    def nearest_many_accelerated(
+        self,
+        positions: tuple[tuple[float, float, float], ...],
+        torch: Any,
+        *,
+        device: Any = "cuda",
+        query_chunk_size: int = 64,
+        candidate_count: int = 256,
+    ) -> tuple[tuple[int, ...] | None, ...] | None:
+        resolved_device = torch.device(device)
+        if (
+            resolved_device.type != "cuda"
+            or not torch.cuda.is_available()
+            or query_chunk_size < 1
+            or candidate_count < 1
+        ):
+            return None
+        if not positions:
+            return ()
+        unique_positions, unique_groups = self._ensure_unique_groups()
+        count = min(candidate_count + 1, len(unique_positions))
+        anchor_tensor = torch.tensor(
+            unique_positions,
+            dtype=torch.float32,
+            device=resolved_device,
+        )
+        candidate_batches = []
+        distance_batches = []
+        with torch.inference_mode():
+            for start in range(0, len(positions), query_chunk_size):
+                query_tensor = torch.tensor(
+                    positions[start : start + query_chunk_size],
+                    dtype=torch.float32,
+                    device=resolved_device,
+                )
+                distances = torch.cdist(query_tensor, anchor_tensor)
+                candidate_distances, candidate_indices = torch.topk(
+                    distances,
+                    count,
+                    dim=1,
+                    largest=False,
+                    sorted=True,
+                )
+                candidate_batches.append(candidate_indices.cpu().numpy())
+                distance_batches.append(candidate_distances.cpu().numpy())
+        candidate_rows = np.concatenate(candidate_batches, axis=0)
+        distance_rows = np.concatenate(distance_batches, axis=0)
+        anchors = np.asarray(unique_positions, dtype=np.float64)
+        results = []
+        for position, indices, approximate_distances in zip(
+            positions, candidate_rows, distance_rows
+        ):
+            if count > candidate_count:
+                if (
+                    float(approximate_distances[candidate_count])
+                    == float(approximate_distances[candidate_count - 1])
+                ):
+                    results.append(None)
+                    continue
+            point = np.asarray(position, dtype=np.float64)
+            candidates = []
+            for group_index in indices[:candidate_count]:
+                resolved_group_index = int(group_index)
+                distance_squared = float(
+                    np.square(point - anchors[resolved_group_index]).sum()
+                )
+                if distance_squared <= self._search_radius_squared:
+                    candidates.extend(
+                        (
+                            distance_squared,
+                            self._stable_ids[metadata_index],
+                            metadata_index,
+                        )
+                        for metadata_index in unique_groups[resolved_group_index]
+                    )
+            results.append(tuple(item[2] for item in sorted(candidates)))
+        return tuple(results)
 
 
 def _compact_density_input_fingerprint(
@@ -781,6 +948,7 @@ def _compact_density_input_fingerprint(
     phase: DensityPhase,
     budget: BudgetEnvelope,
     cycle: int,
+    metadata_row_cache: dict[str, tuple[GaussianMetadata, bytes]] | None = None,
 ) -> str:
     digest = hashlib.sha256()
     for value in (
@@ -798,19 +966,32 @@ def _compact_density_input_fingerprint(
         digest.update(b"\0")
     metadata_bytes = bytearray()
     for item in metadata:
-        metadata_bytes.extend(item.stable_id.encode("utf-8"))
-        metadata_bytes.append(0)
-        metadata_bytes.extend(item.anchor.source_id.encode("utf-8"))
-        metadata_bytes.append(0)
-        metadata_bytes.extend(
-            struct.pack(
-                "<qddddddd",
-                item.anchor.material_index,
-                item.priority,
-                *item.anchor.position,
-                *item.anchor.normal,
-            )
+        cached = (
+            metadata_row_cache.get(item.stable_id)
+            if metadata_row_cache is not None
+            else None
         )
+        if cached is not None and cached[0] is item:
+            row = cached[1]
+        else:
+            row = b"".join(
+                (
+                    item.stable_id.encode("utf-8"),
+                    b"\0",
+                    item.anchor.source_id.encode("utf-8"),
+                    b"\0",
+                    struct.pack(
+                        "<qddddddd",
+                        item.anchor.material_index,
+                        item.priority,
+                        *item.anchor.position,
+                        *item.anchor.normal,
+                    ),
+                )
+            )
+            if metadata_row_cache is not None:
+                metadata_row_cache[item.stable_id] = (item, row)
+        metadata_bytes.extend(row)
     digest.update(metadata_bytes)
     digest.update(str(aggregated.view_count).encode("utf-8"))
     digest.update(b"\0")
@@ -823,23 +1004,45 @@ def _compact_density_input_fingerprint(
         aggregated.pressure,
     ):
         digest.update(np.ascontiguousarray(values, dtype=np.float64).tobytes())
-    digest.update(
-        _canonical_json(
-            [
-                asdict(item)
-                for item in sorted(
-                    demands, key=lambda value: value.source.source_id
-                )
-            ]
-        ).encode("utf-8")
-    )
+    for demand in sorted(demands, key=lambda item: item.source.source_id):
+        source = demand.source
+        _update_length_prefixed_text(digest, source.source_id)
+        digest.update(struct.pack("<3d3d", *source.position, *source.normal))
+        if source.tangent is None:
+            digest.update(b"\0")
+        else:
+            digest.update(b"\1")
+            digest.update(struct.pack("<3d", *source.tangent))
+        digest.update(
+            struct.pack(
+                "<3dqd?dq",
+                *source.base_color,
+                source.material_index,
+                source.priority,
+                source.valid,
+                source.local_spacing_meters,
+                demand.persistence_cycles,
+            )
+        )
+        digest.update(struct.pack("<I", len(demand.channels)))
+        for channel, sample in demand.channels:
+            _update_length_prefixed_text(digest, channel)
+            digest.update(struct.pack("<dq", sample.value, sample.support_count))
     return digest.hexdigest().upper()
+
+
+def _update_length_prefixed_text(digest: Any, value: str) -> None:
+    encoded = value.encode("utf-8")
+    digest.update(struct.pack("<I", len(encoded)))
+    digest.update(encoded)
 
 
 def _compact_aggregated_evidence(
     metadata: tuple[GaussianMetadata, ...],
     aggregated: CompactAggregatedEvidence
     | tuple[AggregatedGaussianEvidence, ...],
+    *,
+    trusted: bool = False,
 ) -> CompactAggregatedEvidence:
     if isinstance(aggregated, CompactAggregatedEvidence):
         result = aggregated
@@ -873,25 +1076,29 @@ def _compact_aggregated_evidence(
                 dtype=np.float64,
             ),
         )
-    count = len(metadata)
-    arrays = (result.contribution, result.projected_footprint, result.pressure)
-    if (
-        result.view_count < 1
-        or not result.strata
-        or any(value.shape != (count,) for value in arrays)
-        or any(not np.isfinite(value).all() for value in arrays)
-        or (result.projected_footprint < 0.0).any()
-        or (result.pressure < 0.0).any()
-    ):
-        raise DensityContractError(
-            "evidence_invalid", "Vectorized compact evidence is invalid"
-        )
+    if not trusted:
+        count = len(metadata)
+        arrays = (result.contribution, result.projected_footprint, result.pressure)
+        if (
+            result.view_count < 1
+            or not result.strata
+            or any(value.shape != (count,) for value in arrays)
+            or any(not np.isfinite(value).all() for value in arrays)
+            or (result.projected_footprint < 0.0).any()
+            or (result.pressure < 0.0).any()
+        ):
+            raise DensityContractError(
+                "evidence_invalid", "Vectorized compact evidence is invalid"
+            )
     return result
 
 
 class SourceAwareDensityPolicy:
     def __init__(self, definition: DensityPolicyDefinition):
         self._definition = definition
+        self._compact_metadata_row_cache: dict[
+            str, tuple[GaussianMetadata, bytes]
+        ] = {}
         self._fingerprint = _sha256(
             {
                 "definition": asdict(definition),
@@ -1055,11 +1262,22 @@ class SourceAwareDensityPolicy:
         *,
         cycle: int,
         environment_fingerprint: str = "0" * 64,
+        torch: Any | None = None,
+        max_sh_degree: int = 3,
+        trusted_inputs: bool = False,
     ) -> CompactMutationPlan:
         _validate_budget(budget)
         _validate_fingerprint(environment_fingerprint, "environment_fingerprint")
         if isinstance(cycle, bool) or not isinstance(cycle, int) or cycle < 0:
             raise DensityContractError("invalid_input", "Density cycle is invalid")
+        if (
+            isinstance(max_sh_degree, bool)
+            or not isinstance(max_sh_degree, int)
+            or max_sh_degree < 0
+        ):
+            raise DensityContractError(
+                "invalid_input", "max_sh_degree must be nonnegative"
+            )
         expected_phase_flags = {
             GEOMETRY_BOOTSTRAP: (False, False),
             JOINT_ALLOCATION: (True, True),
@@ -1072,8 +1290,12 @@ class SourceAwareDensityPolicy:
             raise DensityContractError(
                 "phase_invalid", "Density phase permissions do not match the profile"
             )
-        stable_ids = [item.stable_id for item in metadata]
-        if not metadata or len(stable_ids) != len(set(stable_ids)):
+        stable_ids = (
+            None if trusted_inputs else [item.stable_id for item in metadata]
+        )
+        if not metadata or (
+            stable_ids is not None and len(stable_ids) != len(set(stable_ids))
+        ):
             raise DensityContractError(
                 "evidence_invalid",
                 "Compact metadata identities are invalid",
@@ -1084,7 +1306,9 @@ class SourceAwareDensityPolicy:
                 "Compact density input exceeds the Budget Envelope",
             )
 
-        compact = _compact_aggregated_evidence(metadata, aggregated)
+        compact = _compact_aggregated_evidence(
+            metadata, aggregated, trusted=trusted_inputs
+        )
         evidence_ready = (
             compact.view_count >= self._definition.minimum_views
             and len(compact.strata) >= self._definition.minimum_strata
@@ -1101,16 +1325,29 @@ class SourceAwareDensityPolicy:
         valid_demands = [item for item in demands if self._demand_valid(item)]
         valid_demands.sort(key=self._demand_sort_key)
         fulfilled_sources = {item.anchor.source_id for item in metadata}
+        available_growth = max(0, budget.target - len(metadata))
         search_radius = float(self._definition.clone_radius_meters)
         spatial_index = (
-            _AnchorSpatialIndex(metadata, search_radius) if valid_demands else None
+            _AnchorSpatialIndex(metadata, search_radius)
+            if valid_demands and available_growth > 0
+            else None
+        )
+        accelerated_candidates = (
+            spatial_index.nearest_many_accelerated(
+                tuple(demand.source.position for demand in valid_demands),
+                torch,
+                candidate_count=ACCELERATED_NEAREST_CANDIDATE_COUNT,
+            )
+            if spatial_index is not None
+            and torch is not None
+            and len(valid_demands) <= ACCELERATED_NEAREST_MAX_DEMANDS
+            else None
         )
         excluded_parent_ids: set[str] = set()
         mutations = []
         unmet = []
-        available_growth = max(0, budget.target - len(metadata))
 
-        for demand in valid_demands:
+        for demand_index, demand in enumerate(valid_demands):
             if demand.source.source_id in fulfilled_sources:
                 continue
             if (
@@ -1121,9 +1358,48 @@ class SourceAwareDensityPolicy:
             ):
                 unmet.append(demand.source.source_id)
                 continue
-            parent_index = spatial_index.nearest(
-                demand.source.position, excluded_parent_ids
+            candidates = (
+                accelerated_candidates[demand_index]
+                if accelerated_candidates is not None
+                else None
             )
+            parent_index = (
+                next(
+                    (
+                        index
+                        for index in candidates
+                        if metadata[index].stable_id not in excluded_parent_ids
+                    ),
+                    None,
+                )
+                if candidates is not None
+                else (
+                    spatial_index.nearest_vectorized(
+                        demand.source.position, excluded_parent_ids
+                    )
+                    if accelerated_candidates is not None
+                    else spatial_index.nearest(
+                        demand.source.position, excluded_parent_ids
+                    )
+                )
+            )
+            if (
+                parent_index is None
+                and candidates
+                and any(
+                    metadata[index].stable_id in excluded_parent_ids
+                    for index in candidates
+                )
+            ):
+                parent_index = (
+                    spatial_index.nearest_vectorized(
+                        demand.source.position, excluded_parent_ids
+                    )
+                    if accelerated_candidates is not None
+                    else spatial_index.nearest(
+                        demand.source.position, excluded_parent_ids
+                    )
+                )
             if parent_index is None:
                 unmet.append(demand.source.source_id)
                 continue
@@ -1151,7 +1427,7 @@ class SourceAwareDensityPolicy:
                         (parent.stable_id,),
                         inherited=None,
                         inherited_priority=parent.priority,
-                        max_sh_degree=3,
+                        max_sh_degree=max_sh_degree,
                         ordinal=0,
                     ),
                     self._new_gaussian(
@@ -1161,7 +1437,7 @@ class SourceAwareDensityPolicy:
                         (parent.stable_id,),
                         inherited=None,
                         inherited_priority=parent.priority,
-                        max_sh_degree=3,
+                        max_sh_degree=max_sh_degree,
                         ordinal=1,
                     ),
                 )
@@ -1177,7 +1453,7 @@ class SourceAwareDensityPolicy:
                         (parent.stable_id,),
                         inherited=None,
                         inherited_priority=parent.priority,
-                        max_sh_degree=3,
+                        max_sh_degree=max_sh_degree,
                     ),
                 )
                 kind = CLONE
@@ -1191,6 +1467,7 @@ class SourceAwareDensityPolicy:
                         CompactMutationOutput(
                             state=state,
                             inherit_appearance_from=parent.stable_id,
+                            initialize_base_color_from_source=True,
                         )
                         for state in output_states
                     ),
@@ -1243,6 +1520,7 @@ class SourceAwareDensityPolicy:
                         kind,
                         (parent.stable_id,),
                         parent.priority,
+                        max_sh_degree=max_sh_degree,
                         ordinal=ordinal,
                     )
                     for ordinal in range(output_count)
@@ -1305,6 +1583,7 @@ class SourceAwareDensityPolicy:
             phase,
             budget,
             cycle,
+            self._compact_metadata_row_cache,
         )
         surface = {
             "schema": COMPACT_MUTATION_PLAN_SCHEMA,
@@ -1785,6 +2064,7 @@ class SourceAwareDensityPolicy:
         lineage: tuple[str, ...],
         priority: float,
         *,
+        max_sh_degree: int,
         ordinal: int,
     ) -> GaussianState:
         stable_id = _stable_id(
@@ -1796,7 +2076,10 @@ class SourceAwareDensityPolicy:
             ordinal,
         )
         return GaussianState(
-            trainable=_COMPACT_INHERITED_TRAINABLE,
+            trainable=replace(
+                _COMPACT_INHERITED_TRAINABLE,
+                sh_rest=(0.0,) * (3 * ((max_sh_degree + 1) ** 2 - 1)),
+            ),
             metadata=GaussianMetadata(
                 stable_id=stable_id,
                 lineage=lineage,

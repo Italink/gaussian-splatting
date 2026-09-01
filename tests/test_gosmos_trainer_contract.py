@@ -1,9 +1,7 @@
 import io
 import json
-import subprocess
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from gosmos_trainer.contract import (
     CAPABILITIES_SCHEMA,
@@ -13,12 +11,12 @@ from gosmos_trainer.contract import (
     LEGACY_DENSITY_POLICY,
     RGB_ONLY_SUPERVISION_PROFILE,
     REQUEST_SCHEMA,
+    SEED_SET_REFERENCE_SCHEMA,
     ContractError,
     request_sha256,
     validate_request,
 )
 from gosmos_trainer.events import EventProtocolError, EventWriter
-from gosmos_trainer.probe import _run, parse_nested_revisions
 
 
 def make_request() -> dict:
@@ -27,10 +25,10 @@ def make_request() -> dict:
         "job_id": "00000000-0000-0000-0000-000000000001",
         "trainer_fingerprint": {
             "schema": "gosmos-trainer-fingerprint/v1",
-            "commit": "0123456789abcdef",
+            "source_id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+            "content_sha256": "C" * 64,
             "capability_sha256": "A" * 64,
             "license_sha256": "B" * 64,
-            "nested_revisions": [],
         },
         "dataset": {"schema": DATASET_SCHEMA, "path": "C:/Dataset Path"},
         "output": {"path": "C:/Output Path", "profile": OUTPUT_PROFILE},
@@ -43,7 +41,6 @@ def make_request() -> dict:
             "budget": {"target": 100000, "peak": 110000},
         },
         "resume": {"checkpoint": None, "compatibility": CHECKPOINT_SCHEMA},
-        "license": {"acknowledged": True},
         "extensions": {},
     }
     document["request_sha256"] = request_sha256(document)
@@ -54,7 +51,10 @@ def make_capabilities() -> dict:
     return {
         "schema": CAPABILITIES_SCHEMA,
         "capability_sha256": "A" * 64,
-        "source": {"commit": "0123456789abcdef", "nested_revisions": []},
+        "source": {
+            "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+            "content_sha256": "C" * 64,
+        },
         "license": {"sha256": "B" * 64},
         "contracts": {
             "requests": [REQUEST_SCHEMA],
@@ -63,6 +63,7 @@ def make_capabilities() -> dict:
             "density_policies": ["gosmos-source-aware-density/draft-1"],
             "output_profiles": [OUTPUT_PROFILE],
             "checkpoints": [CHECKPOINT_SCHEMA],
+            "initializations": [SEED_SET_REFERENCE_SCHEMA],
         },
     }
 
@@ -72,7 +73,7 @@ class TrainerRequestTests(unittest.TestCase):
         document = make_request()
         validate_request(document, make_capabilities())
         self.assertEqual(
-            "D208E0453AEA43E4E10EA3DCBCF417F4CE55A090F0C2D555562E409DD4886C68",
+            "CCDA2C9B0ED14E7EBEF4A845E4BB4F84AC55B9125D3DC2C45058A00171891691",
             document["request_sha256"],
         )
         self.assertEqual(
@@ -87,7 +88,7 @@ class TrainerRequestTests(unittest.TestCase):
             validate_request(document)
         self.assertEqual("unknown_field", raised.exception.code)
 
-    def test_version_hash_and_license_are_required(self) -> None:
+    def test_version_and_hash_shape_are_required(self) -> None:
         document = make_request()
         document["schema"] = "gosmos-trainer-request/v2"
         document["request_sha256"] = request_sha256(document)
@@ -96,11 +97,11 @@ class TrainerRequestTests(unittest.TestCase):
         self.assertEqual("unsupported_version", raised.exception.code)
 
         document = make_request()
-        document["license"]["acknowledged"] = False
+        document["license"] = {"acknowledged": True}
         document["request_sha256"] = request_sha256(document)
         with self.assertRaises(ContractError) as raised:
             validate_request(document)
-        self.assertEqual("license_not_acknowledged", raised.exception.code)
+        self.assertEqual("unknown_field", raised.exception.code)
 
         document = make_request()
         document["training"]["fixed_updates"] += 1
@@ -124,6 +125,22 @@ class TrainerRequestTests(unittest.TestCase):
             validate_request(document)
         self.assertEqual("unsupported_variant", raised.exception.code)
 
+    def test_versioned_seed_set_reference_is_validated(self) -> None:
+        document = make_request()
+        document["extensions"]["initialization"] = {
+            "schema": SEED_SET_REFERENCE_SCHEMA,
+            "path": "C:/Benchmark/SeedSet.json",
+            "sha256": "C" * 64,
+        }
+        document["request_sha256"] = request_sha256(document)
+        validate_request(document, make_capabilities())
+
+        document["extensions"]["initialization"]["raw_flag"] = "--densify"
+        document["request_sha256"] = request_sha256(document)
+        with self.assertRaises(ContractError) as raised:
+            validate_request(document, make_capabilities())
+        self.assertEqual("unknown_field", raised.exception.code)
+
 
 class EventWriterTests(unittest.TestCase):
     def test_event_stream_is_ndjson_and_terminal_is_unique(self) -> None:
@@ -136,27 +153,6 @@ class EventWriterTests(unittest.TestCase):
         self.assertEqual("terminal", events[-1]["type"])
         with self.assertRaises(EventProtocolError):
             writer.emit("terminal", {"status": "failed", "exit_code": 2})
-
-
-class ProbeTests(unittest.TestCase):
-    def test_git_probe_does_not_inherit_host_stdin_handle(self) -> None:
-        completed = subprocess.CompletedProcess(["git", "status"], 0, "", "")
-        with mock.patch(
-            "gosmos_trainer.probe.subprocess.run", return_value=completed
-        ) as run:
-            self.assertIs(completed, _run(["git", "status"], Path("C:/Trainer")))
-        self.assertIs(subprocess.DEVNULL, run.call_args.kwargs["stdin"])
-
-    def test_nested_revision_parser_preserves_git_state(self) -> None:
-        revisions = parse_nested_revisions(
-            " 0123456789abcdef submodules/clean (heads/main)\n"
-            "+abcdef0123456789 submodules/mismatch (heads/main)\n"
-            "-fedcba9876543210 submodules/missing\n"
-        )
-        self.assertEqual(
-            ["clean", "mismatch", "uninitialized"],
-            [revision["status"] for revision in revisions],
-        )
 
 
 if __name__ == "__main__":

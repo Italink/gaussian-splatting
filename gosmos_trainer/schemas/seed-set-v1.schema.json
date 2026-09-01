@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gosmos-seed-set/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "seed_set_sha256",
+    "dataset_sha256",
+    "strategy",
+    "target_count",
+    "payload",
+    "provenance"
+  ],
+  "properties": {
+    "schema": {"const": "gosmos-seed-set/v1"},
+    "seed_set_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
+    "dataset_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
+    "strategy": {
+      "enum": [
+        "QEMMeshSeed",
+        "ExactNanoGS",
+        "ScaleTopK",
+        "ProgressiveScaleTopKLOD",
+        "RandomSurface"
+      ]
+    },
+    "target_count": {"type": "integer", "minimum": 1},
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "path", "sha256"],
+      "properties": {
+        "profile": {
+          "enum": [
+            "gosmos-initial-candidates/v1",
+            "gosmos-standard-3dgs-ply/v1"
+          ]
+        },
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["builder", "source_sha256", "parameters"],
+      "properties": {
+        "builder": {"type": "string", "minLength": 1},
+        "source_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
+        "parameters": {"type": "object"}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "strategy": {"enum": ["QEMMeshSeed", "RandomSurface"]}
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "properties": {
+              "profile": {"const": "gosmos-initial-candidates/v1"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "strategy": {
+            "enum": ["ExactNanoGS", "ScaleTopK", "ProgressiveScaleTopKLOD"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "properties": {
+              "profile": {"const": "gosmos-standard-3dgs-ply/v1"}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

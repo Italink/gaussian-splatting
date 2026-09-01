@@ -5,7 +5,7 @@ import math
 import os
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from .contract import (
+    BASECOLOR_SH_DEGREE,
     CHECKPOINT_SCHEMA,
     DENSITY_POLICY,
     OUTPUT_PROFILE,
@@ -41,6 +42,12 @@ from .density import (
     phase_from_supervision,
 )
 from .events import EventWriter
+from .initialization import (
+    SeedSetError,
+    attach_candidates_to_surface,
+    attach_snapshot_to_surface,
+    load_seed_set,
+)
 from .resources import ResourceCollectionError, TrainingResourceCollector
 from .supervision import (
     ExactGeometrySupervisionProfile,
@@ -132,14 +139,72 @@ def _asset_extent(dataset: GosmosDataset) -> float:
 
 _APPEARANCE_COVERAGE_FLOOR = 0.05
 _APPEARANCE_RELATIVE_INVERSE_DEPTH_TOLERANCE = 0.05
+_SH_C0 = 0.28209479177387814
+_APPEARANCE_REFERENCE_WEIGHT = 0.01
+_APPEARANCE_GAMUT_WEIGHT = 0.002
+_TEXTURE_DETAIL_MAX_VIEWS = 32
+_TEXTURE_DETAIL_MAX_PER_VIEW = 256
+_TEXTURE_DETAIL_GRADIENT_THRESHOLD = 0.01
+_TEXTURE_DETAIL_SUPPRESSION_RADIUS = 2
+_TEXTURE_DETAIL_BARYCENTRIC_BINS = 8192
+
+
+def _reference_color_map(sources: tuple[Any, ...]) -> dict[str, tuple[float, ...]]:
+    return {source.source_id: source.base_color for source in sources}
+
+
+def _reference_color_tensor(
+    metadata: tuple[GaussianMetadata, ...],
+    reference_colors: dict[str, tuple[float, ...]],
+    model: Any,
+    torch: Any,
+) -> Any:
+    current = (
+        model.get_features_dc[:, 0, :].detach() * _SH_C0 + 0.5
+    ).clamp(0.0, 1.0)
+    current_cpu = current.cpu().numpy()
+    values = np.empty((len(metadata), 3), dtype=np.float32)
+    for index, item in enumerate(metadata):
+        values[index] = reference_colors.get(
+            item.anchor.source_id, current_cpu[index]
+        )
+    return torch.as_tensor(values, device=current.device, dtype=current.dtype)
+
+
+def _reference_color_map_from_tensor(
+    metadata: tuple[GaussianMetadata, ...], reference_colors: Any
+) -> dict[str, tuple[float, ...]]:
+    values = reference_colors.detach().cpu().numpy()
+    return {
+        item.anchor.source_id: tuple(float(value) for value in values[index])
+        for index, item in enumerate(metadata)
+    }
+
+
+def _appearance_regularization(
+    model: Any, reference_colors: Any, torch: Any
+) -> tuple[Any, Any, Any]:
+    dc_color = model.get_features_dc[:, 0, :] * _SH_C0 + 0.5
+    reference = torch.nn.functional.smooth_l1_loss(
+        dc_color, reference_colors, beta=0.05
+    )
+    gamut = (
+        torch.relu(-dc_color).square() + torch.relu(dc_color - 1.0).square()
+    ).mean()
+    total = (
+        _APPEARANCE_REFERENCE_WEIGHT * reference
+        + _APPEARANCE_GAMUT_WEIGHT * gamut
+    )
+    return total, reference.detach(), gamut.detach()
 
 
 def _appearance_initialized_pool(
     dataset: GosmosDataset,
     view_loader: Any | None = None,
+    pool: CandidatePool | None = None,
 ) -> tuple[CandidatePool, int, int]:
-    pool = dataset.candidates
-    positions = pool.positions.astype(np.float64, copy=False)
+    source_pool = pool or dataset.candidates
+    positions = source_pool.positions.astype(np.float64, copy=False)
     count = len(positions)
     accumulated_color = np.zeros((count, 3), dtype=np.float64)
     accumulated_weight = np.zeros(count, dtype=np.float64)
@@ -206,13 +271,13 @@ def _appearance_initialized_pool(
         accumulated_weight[candidate_indices] += weights
 
     observed = accumulated_weight > 0.0
-    colors = pool.colors.astype(np.float64) / 255.0
+    colors = source_pool.colors.astype(np.float64) / 255.0
     colors[observed] = (
         accumulated_color[observed] / accumulated_weight[observed, None]
     )
-    for material_index in np.unique(pool.material_indices[~observed]):
-        fallback = (~observed) & (pool.material_indices == material_index)
-        references = observed & (pool.material_indices == material_index)
+    for material_index in np.unique(source_pool.material_indices[~observed]):
+        fallback = (~observed) & (source_pool.material_indices == material_index)
+        references = observed & (source_pool.material_indices == material_index)
         if references.any():
             colors[fallback] = np.average(
                 colors[references],
@@ -223,19 +288,256 @@ def _appearance_initialized_pool(
     quantized = np.clip(np.rint(colors * 255.0), 0.0, 255.0).astype(np.uint8)
     quantized.setflags(write=False)
     initialized = CandidatePool(
-        positions=pool.positions,
-        normals=pool.normals,
+        positions=source_pool.positions,
+        normals=source_pool.normals,
         colors=quantized,
-        material_indices=pool.material_indices,
-        priorities=pool.priorities,
+        material_indices=source_pool.material_indices,
+        priorities=source_pool.priorities,
     )
     return initialized, int(observed.sum()), len(train_views)
 
 
-def _candidate_sources(pool: CandidatePool, torch: Any) -> tuple[Any, ...]:
+def _texture_detail_augmented_pool(
+    dataset: GosmosDataset,
+    view_loader: Any,
+    pool: CandidatePool,
+    torch: Any | None,
+    *,
+    max_views: int = _TEXTURE_DETAIL_MAX_VIEWS,
+    max_per_view: int = _TEXTURE_DETAIL_MAX_PER_VIEW,
+    gradient_threshold: float = _TEXTURE_DETAIL_GRADIENT_THRESHOLD,
+) -> tuple[CandidatePool, int, int, np.ndarray]:
+    if (
+        max_views < 1
+        or max_per_view < 1
+        or not math.isfinite(gradient_threshold)
+        or gradient_threshold <= 0.0
+    ):
+        raise ValueError("Texture detail candidate settings are invalid")
+    train_views = tuple(view for view in dataset.views if view.split == "train")
+    if not train_views:
+        train_views = dataset.views
+    sample_count = min(max_views, len(train_views))
+    if sample_count == len(train_views):
+        sampled_ordinals = tuple(range(len(train_views)))
+    elif sample_count == 1:
+        sampled_ordinals = (len(train_views) // 2,)
+    else:
+        sampled_ordinals = tuple(
+            index * (len(train_views) - 1) // (sample_count - 1)
+            for index in range(sample_count)
+        )
+
+    import cv2
+
+    world_points: list[np.ndarray] = []
+    colors: list[np.ndarray] = []
+    scores: list[float] = []
+    local_spacings: list[float] = []
+    suppression_radius = _TEXTURE_DETAIL_SUPPRESSION_RADIUS
+    candidate_multiplier = 32
+    kernel = np.ones(
+        (2 * suppression_radius + 1, 2 * suppression_radius + 1),
+        dtype=np.uint8,
+    )
+    for ordinal in sampled_ordinals:
+        target = view_loader(train_views[ordinal].camera_index)
+        coverage = np.asarray(target.coverage, dtype=np.float32)
+        core = cv2.erode(
+            (coverage >= 1.0 - 4.0 / 65535.0).astype(np.uint8), kernel
+        ).astype(bool)
+        conditional_color = np.divide(
+            target.premultiplied_color,
+            np.maximum(coverage[..., None], 1.0e-12),
+        ).astype(np.float32, copy=False)
+        gradient_x = cv2.Sobel(conditional_color, cv2.CV_32F, 1, 0, ksize=3)
+        gradient_y = cv2.Sobel(conditional_color, cv2.CV_32F, 0, 1, ksize=3)
+        gradient = np.sqrt(
+            gradient_x * gradient_x + gradient_y * gradient_y
+        ).max(axis=2)
+        eligible = np.flatnonzero(
+            (core & (gradient >= gradient_threshold)).reshape(-1)
+        )
+        if len(eligible) == 0:
+            continue
+        ranked_limit = min(len(eligible), max_per_view * candidate_multiplier)
+        eligible_scores = gradient.reshape(-1)[eligible]
+        if len(eligible) > ranked_limit:
+            partition = np.argpartition(-eligible_scores, ranked_limit - 1)[
+                :ranked_limit
+            ]
+            eligible = eligible[partition]
+            eligible_scores = eligible_scores[partition]
+        order = np.lexsort((eligible, -eligible_scores))
+        blocked = np.zeros(core.shape, dtype=bool)
+        selected = []
+        width = core.shape[1]
+        for ranked_index in order:
+            flat_index = int(eligible[ranked_index])
+            pixel_y, pixel_x = divmod(flat_index, width)
+            if blocked[pixel_y, pixel_x]:
+                continue
+            selected.append(flat_index)
+            y0 = max(0, pixel_y - suppression_radius)
+            y1 = min(core.shape[0], pixel_y + suppression_radius + 1)
+            x0 = max(0, pixel_x - suppression_radius)
+            x1 = min(core.shape[1], pixel_x + suppression_radius + 1)
+            blocked[y0:y1, x0:x1] = True
+            if len(selected) >= max_per_view:
+                break
+        if not selected:
+            continue
+        flat_indices = np.asarray(selected, dtype=np.int64)
+        pixel_y, pixel_x = np.divmod(flat_indices, width)
+        conditional_inverse_depth = (
+            target.premultiplied_inverse_depth[pixel_y, pixel_x]
+            / np.maximum(coverage[pixel_y, pixel_x], 1.0e-12)
+        )
+        valid = np.isfinite(conditional_inverse_depth) & (
+            conditional_inverse_depth > 0.0
+        )
+        if not valid.any():
+            continue
+        pixel_y = pixel_y[valid]
+        pixel_x = pixel_x[valid]
+        depths = 1.0 / conditional_inverse_depth[valid]
+        camera = target.camera
+        camera_points = np.column_stack(
+            (
+                (pixel_x + 0.5 - camera.cx) * depths / camera.fx,
+                (pixel_y + 0.5 - camera.cy) * depths / camera.fy,
+                depths,
+            )
+        )
+        world_points.extend(
+            (
+                camera.rotation_rows.T
+                @ (camera_points - camera.translation).T
+            ).T
+        )
+        colors.extend(conditional_color[pixel_y, pixel_x])
+        scores.extend(gradient[pixel_y, pixel_x].astype(np.float64))
+        local_spacings.extend(
+            np.maximum(depths / float(camera.fx), depths / float(camera.fy))
+        )
+
+    if not world_points:
+        return (
+            pool,
+            0,
+            sample_count,
+            np.full(len(pool.positions), np.inf, dtype=np.float64),
+        )
+    query_points = np.asarray(world_points, dtype=np.float64)
+    if torch is not None and hasattr(
+        dataset.surface_query, "nearest_batch_accelerated"
+    ):
+        queries = dataset.surface_query.nearest_batch_accelerated(
+            query_points, torch, device="cuda"
+        )
+    elif hasattr(dataset.surface_query, "nearest_batch"):
+        queries = dataset.surface_query.nearest_batch(query_points)
+    else:
+        queries = tuple(
+            dataset.surface_query.nearest(point) for point in query_points
+        )
+
+    detail_by_surface: dict[
+        tuple[int, int, int, int], tuple[Any, np.ndarray, float, float]
+    ] = {}
+    for query, color, score, local_spacing in zip(
+        queries, colors, scores, local_spacings
+    ):
+        barycentric_bins = tuple(
+            int(round(float(value) * _TEXTURE_DETAIL_BARYCENTRIC_BINS))
+            for value in query.barycentric
+        )
+        key = (int(query.triangle_index), *barycentric_bins)
+        previous = detail_by_surface.get(key)
+        if previous is None or score > previous[2]:
+            detail_by_surface[key] = (
+                query,
+                np.asarray(color),
+                score,
+                local_spacing,
+            )
+    ordered_details = tuple(detail_by_surface[key] for key in sorted(detail_by_surface))
+    if not ordered_details:
+        return (
+            pool,
+            0,
+            sample_count,
+            np.full(len(pool.positions), np.inf, dtype=np.float64),
+        )
+
+    detail_positions = np.asarray(
+        [item[0].closest_point for item in ordered_details], dtype=np.float64
+    )
+    detail_normals = np.asarray(
+        [item[0].reference_normal for item in ordered_details], dtype=np.float64
+    )
+    detail_colors = np.clip(
+        np.rint(
+            np.asarray([item[1] for item in ordered_details], dtype=np.float64)
+            * 255.0
+        ),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    detail_materials = np.asarray(
+        [item[0].material_index for item in ordered_details], dtype=np.int32
+    )
+    priority_base = float(pool.priorities.max(initial=0.0))
+    detail_priorities = priority_base + np.asarray(
+        [item[2] for item in ordered_details], dtype=np.float64
+    )
+    local_spacing_caps = np.concatenate(
+        (
+            np.full(len(pool.positions), np.inf, dtype=np.float64),
+            np.asarray([item[3] for item in ordered_details], dtype=np.float64),
+        )
+    )
+    augmented = CandidatePool(
+        positions=np.concatenate((pool.positions, detail_positions), axis=0),
+        normals=np.concatenate((pool.normals, detail_normals), axis=0),
+        colors=np.concatenate((pool.colors, detail_colors), axis=0),
+        material_indices=np.concatenate(
+            (pool.material_indices, detail_materials), axis=0
+        ),
+        priorities=np.concatenate((pool.priorities, detail_priorities), axis=0),
+    )
+    for value in (
+        augmented.positions,
+        augmented.normals,
+        augmented.colors,
+        augmented.material_indices,
+        augmented.priorities,
+    ):
+        value.setflags(write=False)
+    local_spacing_caps.setflags(write=False)
+    return augmented, len(ordered_details), sample_count, local_spacing_caps
+
+
+def _candidate_sources(
+    pool: CandidatePool,
+    torch: Any,
+    local_spacing_caps: np.ndarray | None = None,
+) -> tuple[Any, ...]:
+    if local_spacing_caps is not None and (
+        local_spacing_caps.shape != (len(pool.positions),)
+        or np.isnan(local_spacing_caps).any()
+        or (local_spacing_caps <= 0.0).any()
+    ):
+        raise TrainingError(
+            "candidate_spacing_failed",
+            "Candidate local spacing caps are invalid",
+        )
     if len(pool.positions) == 1:
+        spacing = np.asarray([1.0e-3], dtype=np.float64)
+        if local_spacing_caps is not None:
+            spacing = np.minimum(spacing, local_spacing_caps)
         return candidate_sources_from_pool(
-            pool, np.asarray([1.0e-3], dtype=np.float64)
+            pool, spacing
         )
     try:
         from simple_knn._C import distCUDA2
@@ -249,6 +551,8 @@ def _candidate_sources(pool: CandidatePool, torch: Any) -> tuple[Any, ...]:
         spacings = (
             torch.sqrt(torch.clamp_min(squared, 1.0e-12)).detach().cpu().numpy()
         )
+        if local_spacing_caps is not None:
+            spacings = np.minimum(spacings, local_spacing_caps)
     except Exception as error:
         raise TrainingError(
             "candidate_spacing_failed",
@@ -308,13 +612,26 @@ def _build_render_cameras(
     return tuple(result)
 
 
-def _target_from_view(view: Any, torch: Any) -> TargetMoments:
+def _target_from_view(
+    view: Any, torch: Any, *, pin_memory: bool = False
+) -> TargetMoments:
 
     def chw(value: np.ndarray) -> Any:
         array = np.asarray(value, dtype=np.float32)
         if array.ndim == 2:
             array = array[..., None]
-        return torch.from_numpy(np.array(array.transpose(2, 0, 1), copy=True))
+        if pin_memory:
+            tensor = torch.empty(
+                (array.shape[2], array.shape[0], array.shape[1]),
+                dtype=torch.float32,
+                pin_memory=True,
+            )
+            tensor.copy_(torch.from_numpy(array).permute(2, 0, 1))
+            return tensor
+        return torch.tensor(
+            array.transpose(2, 0, 1),
+            dtype=torch.float32,
+        )
 
     return TargetMoments(
         color=chw(view.premultiplied_color),
@@ -366,24 +683,8 @@ class _TrainingTargetCache:
         *,
         gpu_budget_bytes: int | None = None,
     ):
+        self._torch = torch
         self._device = torch.device(device)
-        self._source_views = {
-            index: dataset.load_view(index) for index in camera_indices
-        }
-        decoded = {
-            index: _target_from_view(view, torch)
-            for index, view in self._source_views.items()
-        }
-        self.decoded_bytes = sum(
-            tensor.numel() * tensor.element_size()
-            for target in decoded.values()
-            for tensor in (
-                target.color,
-                target.coverage,
-                target.inverse_depth,
-                target.normal,
-            )
-        )
         if gpu_budget_bytes is None:
             if self._device.type == "cuda":
                 free, _ = torch.cuda.mem_get_info(self._device)
@@ -393,51 +694,221 @@ class _TrainingTargetCache:
                 )
             else:
                 gpu_budget_bytes = 0
+        self._packed_targets = None
+        if self._device.type == "cuda" and hasattr(dataset, "load_packed_view"):
+            first_packed = dataset.load_packed_view(camera_indices[0])
+            logical_bytes = (
+                int(first_packed.coverage.size)
+                * 8
+                * torch.tensor([], dtype=torch.float32).element_size()
+                * len(camera_indices)
+            )
+            if logical_bytes > gpu_budget_bytes:
+                self.decoded_bytes = logical_bytes
+                self._source_views = None
+                self._view_metadata = {}
+                self._targets = None
+                self._packed_targets = {}
+                self._view_metadata[camera_indices[0]] = (
+                    first_packed.record,
+                    first_packed.camera,
+                )
+                packed_target = self._pack_view(
+                    first_packed, torch
+                )
+                packed_bytes = self._packed_target_bytes(packed_target)
+                self.resident_bytes = packed_bytes * len(camera_indices)
+                self._packed_targets[camera_indices[0]] = packed_target
+                del first_packed
+                for index in camera_indices[1:]:
+                    view = dataset.load_packed_view(index)
+                    self._view_metadata[index] = (view.record, view.camera)
+                    self._packed_targets[index] = self._pack_view(view, torch)
+                self.strategy = "cpu_packed_mixed_precision"
+                self.retained_source_view_count = 0
+                return
+        first_index = camera_indices[0]
+        first_view = dataset.load_view(first_index)
+        first_bytes = sum(
+            int(value.nbytes)
+            for value in (
+                first_view.premultiplied_color,
+                first_view.coverage,
+                first_view.premultiplied_inverse_depth,
+                first_view.premultiplied_normal,
+            )
+        )
+        self.decoded_bytes = first_bytes * len(camera_indices)
+        self.resident_bytes = self.decoded_bytes
         use_gpu = (
             self._device.type == "cuda"
             and self.decoded_bytes <= gpu_budget_bytes
         )
         if use_gpu:
+            self._source_views = {first_index: first_view}
             self._targets = {
-                index: _move_target(target, self._device)
-                for index, target in decoded.items()
+                first_index: _move_target(
+                    _target_from_view(first_view, torch), self._device
+                )
             }
+            for index in camera_indices[1:]:
+                view = dataset.load_view(index)
+                self._source_views[index] = view
+                self._targets[index] = _move_target(
+                    _target_from_view(view, torch), self._device
+                )
             self.strategy = "gpu_resident"
         else:
-            if self._device.type == "cuda":
-                decoded = {
-                    index: TargetMoments(
-                        color=target.color.pin_memory(),
-                        coverage=target.coverage.pin_memory(),
-                        inverse_depth=target.inverse_depth.pin_memory(),
-                        normal=target.normal.pin_memory(),
-                        boundary_mask=(
-                            target.boundary_mask.pin_memory()
-                            if target.boundary_mask is not None
-                            else None
-                        ),
-                        depth_discontinuity_mask=(
-                            target.depth_discontinuity_mask.pin_memory()
-                            if target.depth_discontinuity_mask is not None
-                            else None
-                        ),
-                    )
-                    for index, target in decoded.items()
-                }
-            self._targets = decoded
+            pin_memory = self._device.type == "cuda"
+            self._source_views = None
+            self._view_metadata = {
+                first_index: (
+                    getattr(first_view, "record", None),
+                    getattr(first_view, "camera", None),
+                )
+            }
+            self._targets = {
+                first_index: _target_from_view(
+                    first_view, torch, pin_memory=pin_memory
+                )
+            }
+            del first_view
+            for index in camera_indices[1:]:
+                view = dataset.load_view(index)
+                self._view_metadata[index] = (
+                    getattr(view, "record", None),
+                    getattr(view, "camera", None),
+                )
+                self._targets[index] = _target_from_view(
+                    view, torch, pin_memory=pin_memory
+                )
             self.strategy = "cpu_resident"
+        self.retained_source_view_count = (
+            len(self._source_views) if self._source_views is not None else 0
+        )
+
+    @staticmethod
+    def _pack_view(view: Any, torch: Any) -> Any:
+        def pinned_chw(value: np.ndarray, dtype: Any) -> Any:
+            array = np.asarray(value)
+            if array.ndim == 2:
+                array = array[..., None]
+            if not array.flags.writeable:
+                array.setflags(write=True)
+            tensor = torch.empty(
+                (array.shape[2], array.shape[0], array.shape[1]),
+                dtype=dtype,
+                pin_memory=True,
+            )
+            tensor.copy_(torch.from_numpy(array).permute(2, 0, 1))
+            return tensor
+
+        geometry = np.asarray(view.geometry, dtype=np.uint16)
+        normal = np.right_shift(geometry[..., :3], 8).astype(np.uint8)
+        return SimpleNamespace(
+            color=pinned_chw(view.color, torch.uint16),
+            coverage=pinned_chw(view.coverage, torch.uint16),
+            normal=pinned_chw(normal, torch.uint8),
+            inverse_depth=pinned_chw(geometry[..., 3], torch.uint16),
+            inverse_depth_scale=float(view.record.inverse_depth_scale),
+        )
+
+    @staticmethod
+    def _packed_target_bytes(target: Any) -> int:
+        return sum(
+            int(value.numel() * value.element_size())
+            for value in (
+                target.color,
+                target.coverage,
+                target.normal,
+                target.inverse_depth,
+            )
+        )
 
     def get(self, camera_index: int) -> TargetMoments:
+        if self._packed_targets is not None:
+            packed = self._packed_targets[camera_index]
+            unit = 1.0 / 65535.0
+            color = packed.color.to(
+                device=self._device,
+                dtype=self._torch.float32,
+                non_blocking=True,
+            ).mul_(unit)
+            coverage = packed.coverage.to(
+                device=self._device,
+                dtype=self._torch.float32,
+                non_blocking=True,
+            ).mul_(unit)
+            normal = packed.normal.to(
+                device=self._device,
+                dtype=self._torch.float32,
+                non_blocking=True,
+            )
+            normal.mul_(2.0 / 255.0).sub_(1.0)
+            normal.mul_((coverage > 0.0).to(normal.dtype))
+            inverse_depth = packed.inverse_depth.to(
+                device=self._device,
+                dtype=self._torch.float32,
+                non_blocking=True,
+            ).mul_(unit * packed.inverse_depth_scale)
+            return TargetMoments(
+                color=color,
+                coverage=coverage,
+                inverse_depth=inverse_depth,
+                normal=normal,
+            )
         target = self._targets[camera_index]
         if target.color.device == self._device:
             return target
         return _move_target(target, self._device, non_blocking=True)
 
     def source_view(self, camera_index: int) -> Any:
-        return self._source_views[camera_index]
+        if self._packed_targets is not None:
+            record, camera = self._view_metadata[camera_index]
+            packed = self._packed_targets[camera_index]
+            unit = 1.0 / 65535.0
+            coverage = packed.coverage[0].numpy().astype(np.float32) * unit
+            normal = (
+                packed.normal
+                .permute(1, 2, 0)
+                .numpy()
+                .astype(np.float32)
+                * (2.0 / 255.0)
+                - 1.0
+            )
+            normal[coverage == 0.0] = 0.0
+            return SimpleNamespace(
+                record=record,
+                camera=camera,
+                premultiplied_color=(
+                    packed.color.permute(1, 2, 0).numpy().astype(np.float32)
+                    * unit
+                ),
+                coverage=coverage,
+                premultiplied_inverse_depth=(
+                    packed.inverse_depth[0].numpy().astype(np.float32)
+                    * unit
+                    * packed.inverse_depth_scale
+                ),
+                premultiplied_normal=normal,
+            )
+        if self._source_views is not None:
+            return self._source_views[camera_index]
+        record, camera = self._view_metadata[camera_index]
+        target = self._targets[camera_index]
+        return SimpleNamespace(
+            record=record,
+            camera=camera,
+            premultiplied_color=target.color.permute(1, 2, 0).numpy(),
+            coverage=target.coverage[0].numpy(),
+            premultiplied_inverse_depth=target.inverse_depth[0].numpy(),
+            premultiplied_normal=target.normal.permute(1, 2, 0).numpy(),
+        )
 
     def release_source_views(self) -> None:
-        self._source_views.clear()
+        if self._source_views is not None:
+            self._source_views.clear()
+            self.retained_source_view_count = 0
 
 
 class _SurfaceBatchCache:
@@ -526,16 +997,30 @@ def _density_evidence_update_indices(
     profile: ExactGeometrySupervisionProfile,
     total_updates: int,
     train_view_count: int,
+    *,
+    max_views_per_cycle: int = 16,
 ) -> tuple[int, ...]:
+    if max_views_per_cycle < 3:
+        raise TrainingError(
+            "training_plan_invalid", "Density evidence requires three views"
+        )
     cycle_updates = _density_cycle_update_indices(
         profile, total_updates, train_view_count
     )
 
     evidence_updates = []
+    sample_count = min(train_view_count, max_views_per_cycle)
     previous_cycle = -1
     for cycle_update in cycle_updates:
         start = max(previous_cycle + 1, cycle_update - train_view_count + 1)
-        evidence_updates.extend(range(start, cycle_update + 1))
+        count = cycle_update - start + 1
+        if count <= sample_count:
+            evidence_updates.extend(range(start, cycle_update + 1))
+        else:
+            evidence_updates.extend(
+                start + index * (count - 1) // (sample_count - 1)
+                for index in range(sample_count)
+            )
         previous_cycle = cycle_update
     return tuple(evidence_updates)
 
@@ -609,6 +1094,13 @@ class _SurfaceDemandAccumulator:
         CHANNEL_DEPTH,
         CHANNEL_NORMAL,
     )
+    _SAMPLING_CHANNEL_WEIGHTS = {
+        CHANNEL_RGB: 3,
+        CHANNEL_COVERAGE: 1,
+        CHANNEL_DEPTH: 1,
+        CHANNEL_NORMAL: 1,
+    }
+    _RGB_NMS_RADIUS = 1
 
     def __init__(
         self,
@@ -616,7 +1108,7 @@ class _SurfaceDemandAccumulator:
         *,
         max_per_view: int = 256,
         nms_radius: int = 4,
-        barycentric_bins: int = 256,
+        barycentric_bins: int = 4096,
         minimum_views: int = 1,
         score_threshold: float = 0.05,
     ):
@@ -654,11 +1146,12 @@ class _SurfaceDemandAccumulator:
         score_plane: Any,
         valid_plane: Any,
         limit: int,
+        nms_radius: int | None = None,
     ) -> list[int]:
         if limit <= 0:
             return []
-        if self._nms_radius > 0:
-            radius = self._nms_radius
+        radius = self._nms_radius if nms_radius is None else nms_radius
+        if radius > 0:
             pooled = self._torch.nn.functional.max_pool2d(
                 score_plane[None, None],
                 kernel_size=2 * radius + 1,
@@ -685,6 +1178,39 @@ class _SurfaceDemandAccumulator:
             .tolist()
         )
 
+    def _sampling_limits(self, channel_names: list[str]) -> dict[str, int]:
+        limits = {name: 0 for name in channel_names}
+        if self._max_per_view <= len(channel_names):
+            for name in channel_names[: self._max_per_view]:
+                limits[name] = 1
+            return limits
+        for name in channel_names:
+            limits[name] = 1
+        remaining = self._max_per_view - len(channel_names)
+        total_weight = sum(self._SAMPLING_CHANNEL_WEIGHTS[name] for name in channel_names)
+        extra_weights = {
+            name: max(
+                0,
+                self._max_per_view * self._SAMPLING_CHANNEL_WEIGHTS[name]
+                - total_weight,
+            )
+            for name in channel_names
+        }
+        total_extra_weight = sum(extra_weights.values())
+        if total_extra_weight == 0:
+            return limits
+        fractional = []
+        assigned = 0
+        for order, name in enumerate(channel_names):
+            weighted = remaining * extra_weights[name]
+            quotient, remainder = divmod(weighted, total_extra_weight)
+            limits[name] += quotient
+            assigned += quotient
+            fractional.append((-remainder, order, name))
+        for _, _, name in sorted(fractional)[: remaining - assigned]:
+            limits[name] += 1
+        return limits
+
     def add(
         self,
         target: TargetMoments,
@@ -710,15 +1236,13 @@ class _SurfaceDemandAccumulator:
             )
         score_plane = score[0]
         foreground_plane = foreground[0]
-        sampling_channels = [
-            channels[name]
-            for name in self._SAMPLING_CHANNEL_ORDER
-            if name in channels
+        sampling_channel_names = [
+            name for name in self._SAMPLING_CHANNEL_ORDER if name in channels
         ]
-        quota, remainder = divmod(self._max_per_view, len(sampling_channels))
+        sampling_limits = self._sampling_limits(sampling_channel_names)
         selected_indices: set[int] = set()
-        for channel_index, channel in enumerate(sampling_channels):
-            channel_limit = quota + int(channel_index < remainder)
+        for channel_name in sampling_channel_names:
+            channel = channels[channel_name]
             channel_valid = channel.valid[0] & foreground_plane
             channel_score = self._torch.where(
                 channel_valid,
@@ -726,7 +1250,16 @@ class _SurfaceDemandAccumulator:
                 self._torch.zeros_like(score_plane),
             )
             selected_indices.update(
-                self._top_indices(channel_score, channel_valid, channel_limit)
+                self._top_indices(
+                    channel_score,
+                    channel_valid,
+                    sampling_limits[channel_name],
+                    nms_radius=(
+                        min(self._nms_radius, self._RGB_NMS_RADIUS)
+                        if channel_name == CHANNEL_RGB
+                        else self._nms_radius
+                    ),
+                )
             )
         for flat_index in self._top_indices(
             score_plane,
@@ -748,35 +1281,78 @@ class _SurfaceDemandAccumulator:
         ).detach().cpu().tolist()
         selected_index_values = selected_index.detach().cpu().tolist()
         width = int(score_plane.shape[1])
-
-        for residual_score, flat_index in sorted(
+        ranked = sorted(
             zip(selected_score_values, selected_index_values),
             key=lambda item: (-item[0], item[1]),
-        ):
-            pixel_y, pixel_x = divmod(int(flat_index), width)
-            coverage = float(target.coverage[0, pixel_y, pixel_x].item())
-            inverse_depth = float(
-                target.inverse_depth[0, pixel_y, pixel_x].item()
-            ) / max(coverage, 1.0e-12)
-            if not math.isfinite(inverse_depth) or inverse_depth <= 0.0:
-                continue
-            depth = 1.0 / inverse_depth
-            camera_point = np.asarray(
-                [
-                    (pixel_x + 0.5 - camera.cx) * depth / camera.fx,
-                    (pixel_y + 0.5 - camera.cy) * depth / camera.fy,
-                    depth,
-                ],
-                dtype=np.float64,
+        )
+        ranked_index = self._torch.tensor(
+            [flat_index for _, flat_index in ranked],
+            device=score_plane.device,
+            dtype=self._torch.int64,
+        )
+        channel_items = tuple(channels.items())
+        sample_rows = [
+            target.coverage.reshape(1, -1),
+            target.inverse_depth.reshape(1, -1),
+            target.color.reshape(3, -1),
+        ]
+        for _, channel in channel_items:
+            sample_rows.extend(
+                (
+                    channel.valid.reshape(1, -1).to(target.color.dtype),
+                    channel.values.reshape(1, -1),
+                )
             )
-            world_point = camera.rotation_rows.T @ (
-                camera_point - camera.translation
+        samples = (
+            self._torch.cat(sample_rows, dim=0)
+            .index_select(1, ranked_index)
+            .detach()
+            .cpu()
+            .numpy()
+        )
+        coverage_values = samples[0]
+        inverse_depth_values = samples[1] / np.maximum(
+            coverage_values, 1.0e-12
+        )
+        valid_samples = np.flatnonzero(
+            np.isfinite(inverse_depth_values) & (inverse_depth_values > 0.0)
+        )
+        if len(valid_samples) == 0:
+            return
+        depths = 1.0 / inverse_depth_values[valid_samples]
+        flat_indices = np.asarray(
+            [ranked[index][1] for index in valid_samples], dtype=np.int64
+        )
+        pixel_y, pixel_x = np.divmod(flat_indices, width)
+        camera_points = np.column_stack(
+            (
+                (pixel_x + 0.5 - camera.cx) * depths / camera.fx,
+                (pixel_y + 0.5 - camera.cy) * depths / camera.fy,
+                depths,
             )
-            query = surface_query.nearest(world_point)
+        )
+        world_points = (
+            camera.rotation_rows.T
+            @ (camera_points - camera.translation).T
+        ).T
+        if hasattr(surface_query, "nearest_batch_accelerated"):
+            queries = surface_query.nearest_batch_accelerated(
+                world_points,
+                self._torch,
+                device=target.color.device,
+            )
+        elif hasattr(surface_query, "nearest_batch"):
+            queries = surface_query.nearest_batch(world_points)
+        else:
+            queries = tuple(surface_query.nearest(point) for point in world_points)
+
+        for sample_index, depth, query in zip(valid_samples, depths, queries):
+            residual_score, _ = ranked[int(sample_index)]
+            coverage = float(coverage_values[sample_index])
             source_id = self._source_id(query)
-            conditional_color = (
-                target.color[:, pixel_y, pixel_x] / max(coverage, 1.0e-12)
-            ).detach().cpu().numpy()
+            conditional_color = samples[2:5, sample_index] / max(
+                coverage, 1.0e-12
+            )
             source = CandidateSource(
                 source_id=source_id,
                 position=tuple(float(value) for value in query.closest_point),
@@ -788,10 +1364,12 @@ class _SurfaceDemandAccumulator:
                 material_index=int(query.material_index),
                 priority=float(residual_score),
                 valid=True,
-                local_spacing_meters=max(
-                    depth / float(camera.fx),
-                    depth / float(camera.fy),
-                    1.0e-6,
+                local_spacing_meters=float(
+                    max(
+                        depth / float(camera.fx),
+                        depth / float(camera.fy),
+                        1.0e-6,
+                    )
                 ),
             )
             pending = self._pending.setdefault(
@@ -800,15 +1378,22 @@ class _SurfaceDemandAccumulator:
                     "source": source,
                     "views": set(),
                     "channels": {},
+                    "color_sum": np.zeros(3, dtype=np.float64),
+                    "color_support": 0,
                 },
             )
             if source.priority > pending["source"].priority:
                 pending["source"] = source
+            pending["color_sum"] += np.asarray(source.base_color, dtype=np.float64)
+            pending["color_support"] += 1
             pending["views"].add(int(camera_index))
-            for channel_name, channel in channels.items():
-                if not bool(channel.valid[0, pixel_y, pixel_x].item()):
+            channel_offset = 5
+            for channel_name, _ in channel_items:
+                valid = samples[channel_offset, sample_index] > 0.5
+                value = float(samples[channel_offset + 1, sample_index])
+                channel_offset += 2
+                if not valid:
                     continue
-                value = float(channel.values[0, pixel_y, pixel_x].item())
                 total, support = pending["channels"].get(channel_name, (0.0, 0))
                 pending["channels"][channel_name] = (total + value, support + 1)
 
@@ -827,6 +1412,19 @@ class _SurfaceDemandAccumulator:
                 else 1
             )
             self._history[source_id] = (self._cycle, persistence)
+            source = pending["source"]
+            if pending["color_support"] > 0:
+                source = replace(
+                    source,
+                    base_color=tuple(
+                        float(value)
+                        for value in np.clip(
+                            pending["color_sum"] / pending["color_support"],
+                            0.0,
+                            1.0,
+                        )
+                    ),
+                )
             samples = []
             for channel_name in self._CHANNEL_ORDER:
                 total, support = pending["channels"].get(channel_name, (0.0, 0))
@@ -838,7 +1436,7 @@ class _SurfaceDemandAccumulator:
                 )
             demands.append(
                 SurfaceDemand(
-                    source=pending["source"],
+                    source=source,
                     persistence_cycles=persistence,
                     channels=tuple(samples),
                 )
@@ -1152,6 +1750,7 @@ def _compatibility(
     dataset: GosmosDataset,
     profile_fingerprint: str,
     density_fingerprint: str,
+    initialization: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema": CHECKPOINT_SCHEMA,
@@ -1159,6 +1758,7 @@ def _compatibility(
         "trainer_fingerprint": document["trainer_fingerprint"],
         "supervision_fingerprint": profile_fingerprint,
         "density_fingerprint": density_fingerprint,
+        "initialization": initialization,
         "seed": document["training"]["seed"],
         "fixed_updates": document["training"]["fixed_updates"],
         "budget": document["training"]["budget"],
@@ -1173,6 +1773,7 @@ def _save_checkpoint(
     compatibility: dict[str, Any],
     peak_gaussians: int,
     final_loss: float,
+    appearance_reference_colors: Any,
     torch: Any,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1183,6 +1784,7 @@ def _save_checkpoint(
         "update": update,
         "model": model.capture(),
         "metadata": metadata,
+        "appearance_reference_colors": appearance_reference_colors.detach().cpu(),
         "exposure": model._exposure.detach(),
         "exposure_mapping": dict(model.exposure_mapping),
         "peak_gaussians": peak_gaussians,
@@ -1205,7 +1807,7 @@ def _load_checkpoint(
     compatibility: dict[str, Any],
     total_updates: int,
     torch: Any,
-) -> tuple[tuple[GaussianMetadata, ...], int, int, float]:
+) -> tuple[tuple[GaussianMetadata, ...], int, int, float, Any]:
     if not path.is_file():
         raise TrainingError("checkpoint_missing", f"Checkpoint does not exist: {path}")
     try:
@@ -1265,11 +1867,29 @@ def _load_checkpoint(
         raise TrainingError(
             "checkpoint_invalid", f"Unable to restore checkpoint state: {error}"
         ) from error
+    appearance_reference_colors = payload.get("appearance_reference_colors")
+    if appearance_reference_colors is None:
+        appearance_reference_colors = (
+            model.get_features_dc[:, 0, :].detach() * _SH_C0 + 0.5
+        ).clamp(0.0, 1.0)
+    elif (
+        not isinstance(appearance_reference_colors, torch.Tensor)
+        or appearance_reference_colors.shape != (len(metadata), 3)
+        or not torch.isfinite(appearance_reference_colors).all().item()
+        or (appearance_reference_colors < 0.0).any().item()
+        or (appearance_reference_colors > 1.0).any().item()
+    ):
+        raise TrainingError(
+            "checkpoint_invalid", "Checkpoint appearance reference is invalid"
+        )
+    else:
+        appearance_reference_colors = appearance_reference_colors.cuda()
     return (
         metadata,
         update,
         int(payload.get("peak_gaussians", len(metadata))),
         float(payload.get("final_loss", math.nan)),
+        appearance_reference_colors,
     )
 
 
@@ -1393,9 +2013,42 @@ def execute_training(
     )
     profile.validate_capabilities(capabilities)
     density = load_density_policy(training["density_policy"])
+    try:
+        seed_set = load_seed_set(
+            document.get("extensions", {}), dataset, target_budget
+        )
+    except SeedSetError as error:
+        raise TrainingError(error.code, str(error)) from error
+    initialization_compatibility = (
+        seed_set.compatibility()
+        if seed_set is not None
+        else {
+            "schema": "gosmos-dataset-candidate-initialization/v1",
+            "dataset_sha256": dataset.dataset_sha256,
+            "target_count": target_budget,
+            "texture_detail_strategy": (
+                "exact_basecolor_depth_gradient_surface_seeds_v1"
+            ),
+        }
+    )
+    if seed_set is not None:
+        writer.emit(
+            "lifecycle",
+            {
+                "state": "seed_set_validated",
+                "strategy": seed_set.strategy,
+                "seed_set_sha256": seed_set.fingerprint,
+                "payload_profile": seed_set.payload_profile,
+                "gaussians": seed_set.target_count,
+            },
+        )
     profile_fingerprint = profile.fingerprint(extent, total_updates)
     compatibility = _compatibility(
-        document, dataset, profile_fingerprint, density.fingerprint
+        document,
+        dataset,
+        profile_fingerprint,
+        density.fingerprint,
+        initialization_compatibility,
     )
     cameras = _build_render_cameras(dataset, extent, torch)
     train_indices = tuple(
@@ -1412,37 +2065,109 @@ def execute_training(
             "state": "targets_cached",
             "strategy": target_cache.strategy,
             "decoded_bytes": target_cache.decoded_bytes,
+            "resident_bytes": target_cache.resident_bytes,
             "views": len(train_indices),
         },
     )
     arguments = _training_arguments(total_updates)
-    model = GaussianModel(3, optimizer_type="default")
+    model = GaussianModel(BASECOLOR_SH_DEGREE, optimizer_type="default")
     resume = document["resume"]["checkpoint"]
+    reference_colors_by_source: dict[str, tuple[float, ...]] = {}
     if resume is None:
-        appearance_pool, observed_candidates, appearance_views = (
-            _appearance_initialized_pool(dataset, target_cache.source_view)
-        )
-        writer.emit(
-            "lifecycle",
-            {
-                "state": "appearance_initialized",
-                "observed_candidates": observed_candidates,
-                "fallback_candidates": len(appearance_pool.positions)
-                - observed_candidates,
-                "train_views": appearance_views,
-            },
-        )
-        initial = density.initialize(
-            _candidate_sources(appearance_pool, torch), budget, max_sh_degree=3
-        )
+        if seed_set is None or seed_set.candidates is not None:
+            source_pool = (
+                dataset.candidates
+                if seed_set is None
+                else attach_candidates_to_surface(seed_set.candidates, dataset)
+            )
+            (
+                source_pool,
+                texture_detail_candidates,
+                texture_detail_views,
+                local_spacing_caps,
+            ) = _texture_detail_augmented_pool(
+                dataset,
+                target_cache.source_view,
+                source_pool,
+                torch,
+            )
+            writer.emit(
+                "lifecycle",
+                {
+                    "state": "texture_detail_candidates_initialized",
+                    "strategy": "exact_basecolor_depth_gradient_surface_seeds_v1",
+                    "candidates": texture_detail_candidates,
+                    "sampled_train_views": texture_detail_views,
+                },
+            )
+            appearance_pool, observed_candidates, appearance_views = (
+                _appearance_initialized_pool(
+                    dataset, target_cache.source_view, source_pool
+                )
+            )
+            writer.emit(
+                "lifecycle",
+                {
+                    "state": "appearance_initialized",
+                    "strategy": (
+                        "DatasetCandidates" if seed_set is None else seed_set.strategy
+                    ),
+                    "observed_candidates": observed_candidates,
+                    "fallback_candidates": len(appearance_pool.positions)
+                    - observed_candidates,
+                    "train_views": appearance_views,
+                },
+            )
+            initial_sources = _candidate_sources(
+                appearance_pool, torch, local_spacing_caps
+            )
+            reference_colors_by_source = _reference_color_map(initial_sources)
+            initial = density.initialize(
+                initial_sources, budget, max_sh_degree=BASECOLOR_SH_DEGREE
+            )
+            if seed_set is not None:
+                initial = attach_snapshot_to_surface(initial, dataset)
+        else:
+            if seed_set.snapshot is None:
+                raise TrainingError(
+                    "seed_set_payload_invalid", "SeedSet has no initialization payload"
+                )
+            initial = seed_set.snapshot
+            writer.emit(
+                "lifecycle",
+                {
+                    "state": "seed_set_loaded",
+                    "strategy": seed_set.strategy,
+                    "seed_set_sha256": seed_set.fingerprint,
+                    "payload_profile": seed_set.payload_profile,
+                    "gaussians": len(initial.gaussians),
+                },
+            )
+        if seed_set is not None and len(initial.gaussians) != target_budget:
+            raise TrainingError(
+                "seed_set_count_mismatch",
+                f"SeedSet produced {len(initial.gaussians)} initial Gaussians; expected {target_budget}",
+            )
         metadata = install_initial_snapshot(model, initial, cameras)
         model.training_setup(arguments)
+        appearance_reference_colors = _reference_color_tensor(
+            metadata, reference_colors_by_source, model, torch
+        )
         start_update = 0
         peak_gaussians = len(metadata)
         final_loss = math.nan
     else:
-        metadata, start_update, peak_gaussians, final_loss = _load_checkpoint(
+        (
+            metadata,
+            start_update,
+            peak_gaussians,
+            final_loss,
+            appearance_reference_colors,
+        ) = _load_checkpoint(
             Path(resume), model, cameras, arguments, compatibility, total_updates, torch
+        )
+        reference_colors_by_source = _reference_color_map_from_tensor(
+            metadata, appearance_reference_colors
         )
         writer.emit("lifecycle", {"state": "resumed", "completed": start_update})
     target_cache.release_source_views()
@@ -1512,34 +2237,57 @@ def execute_training(
                     "active_sh_degree": int(model.active_sh_degree),
                 },
             )
+        training_target = target_cache.get(camera_index)
+        exact_supervision = (
+            validate_values
+            or collect_evidence
+            or update in demand_updates
+            or update % 8 == 0
+            or completed_update == total_updates
+        )
+        collect_details = collect_evidence or update in demand_updates
         rendered = render(
             cameras[camera_index],
             model,
             pipe,
             background,
-            geometry_moments=True,
+            geometry_moments=exact_supervision,
         )
-        training_target = target_cache.get(camera_index)
-        result = profile.evaluate(
-            training_target,
-            _render_moments(rendered),
-            surface_cache.get(model, metadata),
-            _attribution(rendered),
-            update,
-            total_updates,
-            extent,
-            validate_values=validate_values,
-            collect_support=collect_evidence,
-            collect_evidence=collect_evidence,
-        )
-        validated_target_indices.add(camera_index)
-        validate_surface = False
-        final_loss = float(result.total_loss.detach().item())
+        if exact_supervision:
+            result = profile.evaluate(
+                training_target,
+                _render_moments(rendered),
+                surface_cache.get(model, metadata),
+                _attribution(rendered),
+                update,
+                total_updates,
+                extent,
+                validate_values=validate_values,
+                collect_support=collect_details,
+                collect_evidence=collect_details,
+            )
+            validated_target_indices.add(camera_index)
+            validate_surface = False
+        else:
+            result = profile.evaluate_rgb_fast(
+                training_target,
+                rendered["render"],
+                update,
+                total_updates,
+                extent,
+            )
+        (
+            appearance_regularization,
+            appearance_reference_penalty,
+            appearance_gamut_penalty,
+        ) = _appearance_regularization(model, appearance_reference_colors, torch)
+        training_loss = result.total_loss + appearance_regularization
+        final_loss = float(training_loss.detach().item())
         if not math.isfinite(final_loss):
             raise TrainingError(
                 "nonfinite_loss", f"Loss became non-finite at update {update + 1}"
             )
-        result.total_loss.backward()
+        training_loss.backward()
         if collect_evidence:
             evidence_accumulator.add(result, camera_index)
         if update in demand_updates:
@@ -1569,6 +2317,10 @@ def execute_training(
             )
             surface_demands = actionable_demands
         if density_update:
+            for demand in surface_demands:
+                reference_colors_by_source[demand.source.source_id] = (
+                    demand.source.base_color
+                )
             density_started = time.perf_counter()
             aggregated_evidence = (
                 evidence_accumulator.aggregate_compact(metadata)
@@ -1588,6 +2340,9 @@ def execute_training(
                     environment_fingerprint=document["trainer_fingerprint"][
                         "capability_sha256"
                     ],
+                    torch=torch,
+                    max_sh_degree=BASECOLOR_SH_DEGREE,
+                    trusted_inputs=True,
                 )
                 plan_finished = time.perf_counter()
                 metadata = apply_compact_plan_to_gaussian_model(
@@ -1621,6 +2376,9 @@ def execute_training(
                 )
                 snapshot_seconds = snapshot_finished - aggregate_finished
                 window_seconds = window_finished - snapshot_finished
+            appearance_reference_colors = _reference_color_tensor(
+                metadata, reference_colors_by_source, model, torch
+            )
             if (
                 plan.active_after != plan.active_before
                 or plan.diagnostics.ordinary_mutations > 0
@@ -1678,6 +2436,12 @@ def execute_training(
                 {
                     "update": completed,
                     "loss": final_loss,
+                    "appearance_reference_penalty": float(
+                        appearance_reference_penalty.item()
+                    ),
+                    "appearance_gamut_penalty": float(
+                        appearance_gamut_penalty.item()
+                    ),
                     "phase": result.phase.name,
                     "gaussians": len(metadata),
                     "active_sh_degree": int(model.active_sh_degree),
@@ -1706,10 +2470,16 @@ def execute_training(
         compatibility,
         peak_gaussians,
         final_loss,
+        appearance_reference_colors,
         torch,
     )
     _write_ply(model, ply_path)
     gaussian_count = validate_standard_ply(ply_path, target_budget, peak_budget)
+    if seed_set is not None and gaussian_count != target_budget:
+        raise TrainingError(
+            "budget_violation",
+            f"Fixed-capacity SeedSet run ended with {gaussian_count} Gaussians; expected {target_budget}",
+        )
     try:
         final_resources = resource_collector.sample(torch)
     except ResourceCollectionError as error:
@@ -1725,6 +2495,7 @@ def execute_training(
         "supervision_fingerprint": profile_fingerprint,
         "density_policy": training["density_policy"],
         "density_fingerprint": density.fingerprint,
+        "initialization": initialization_compatibility,
         "output_profile": OUTPUT_PROFILE,
         "fixed_updates": total_updates,
         "gaussian_count": gaussian_count,
