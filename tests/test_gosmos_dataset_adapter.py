@@ -26,6 +26,7 @@ from gosmos_trainer.dataset import (
     ViewRecord,
     _decode_png16,
     _decode_view,
+    _load_materials,
     derive_view_split,
     load_dataset,
 )
@@ -89,6 +90,33 @@ def make_request(dataset_path: Path) -> dict:
 
 
 class DatasetAdapterTests(unittest.TestCase):
+    def test_translucent_surface_approximation_is_an_explicit_material_semantic(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "materials.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "gosmos-material-semantics/v1",
+                        "materials": [
+                            {
+                                "index": 0,
+                                "slot": "Lens",
+                                "asset": "/Game/Camera/Camera_Lens",
+                                "classification": "translucent-approximation",
+                                "mask_clip_value": 0.0,
+                                "fingerprint": "A" * 64,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            materials = _load_materials(root)
+
+        self.assertEqual(1, len(materials))
+        self.assertEqual("translucent-approximation", materials[0].classification)
+
     def test_real_ue_fixture_decodes_bit_exact_targets(self) -> None:
         first = load_dataset(DATASET_FIXTURE)
         second = load_dataset(DATASET_FIXTURE)

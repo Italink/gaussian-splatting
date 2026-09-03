@@ -692,13 +692,19 @@ def _load_materials(root: Path) -> tuple[MaterialRecord, ...]:
         classification = _string(
             record, "classification", f"material[{expected_index}]"
         )
-        if classification not in {"opaque", "masked"}:
+        if classification not in {
+            "opaque",
+            "masked",
+            "translucent-approximation",
+        }:
             _fail(
                 "dataset_material_unsupported",
                 f"Unsupported material classification: {classification}",
             )
         clip = _number(record, "mask_clip_value", f"material[{expected_index}]")
-        if not 0.0 <= clip <= 1.0 or (classification == "opaque" and clip != 0.0):
+        if not 0.0 <= clip <= 1.0 or (
+            classification != "masked" and clip != 0.0
+        ):
             _fail(
                 "dataset_invalid",
                 f"Material {expected_index} mask clip value is invalid",
