@@ -348,8 +348,24 @@ class DatasetAdapterTests(unittest.TestCase):
                 "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
                 "content_sha256": "C" * 64,
             },
+            environment={
+                "imports_ok": True,
+                "cuda_available": True,
+                "smoke_ok": True,
+                "rasterizer_contract": RASTERIZER_CONTRACT,
+                "rasterizer_contract_ok": True,
+            },
+        )
+        incomplete_environment = build_capabilities(
+            repository,
+            source={
+                "id": "embedded://Gosmos/Source/ThirdParty/GaussianSplatting",
+                "content_sha256": "C" * 64,
+            },
             environment={"imports_ok": True, "cuda_available": True, "smoke_ok": True},
         )
+        self.assertTrue(capabilities["ready"])
+        self.assertFalse(incomplete_environment["ready"])
         self.assertEqual([DATASET_SCHEMA], capabilities["contracts"]["datasets"])
         self.assertEqual(
             [
@@ -359,10 +375,7 @@ class DatasetAdapterTests(unittest.TestCase):
             capabilities["contracts"]["supervision_profiles"],
         )
         self.assertEqual(
-            [
-                "gosmos-source-aware-density/draft-1",
-                "gosmos-legacy-density-controlled/draft-1",
-            ],
+            ["gosmos-source-aware-density/draft-1"],
             capabilities["contracts"]["density_policies"],
         )
         self.assertEqual(
@@ -520,6 +533,41 @@ class DatasetAdapterTests(unittest.TestCase):
                 )
             )
 
+            import torch
+
+            for mutation_name, mutate in (
+                (
+                    "missing-appearance",
+                    lambda payload: payload.pop("appearance_reference_colors"),
+                ),
+                (
+                    "unknown-root",
+                    lambda payload: payload.__setitem__("legacy_backend", "graphdeco"),
+                ),
+            ):
+                payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+                mutate(payload)
+                invalid_checkpoint = root / f"{mutation_name}.pt"
+                torch.save(payload, invalid_checkpoint)
+                document["resume"]["checkpoint"] = str(invalid_checkpoint)
+                document["request_sha256"] = request_sha256(document)
+                request_path.write_text(json.dumps(document), encoding="utf-8")
+                invalid_stream = io.StringIO()
+                with patch(
+                    "gosmos_trainer.cli.build_capabilities", return_value=capabilities
+                ):
+                    invalid_code = run_request(
+                        request_path, EventWriter(invalid_stream)
+                    )
+                invalid_events = [
+                    json.loads(line) for line in invalid_stream.getvalue().splitlines()
+                ]
+                self.assertEqual(4, invalid_code)
+                self.assertEqual(
+                    "checkpoint_invalid", invalid_events[-2]["payload"]["code"]
+                )
+
+            document["resume"]["checkpoint"] = str(checkpoint)
             document["training"]["seed"] += 1
             document["request_sha256"] = request_sha256(document)
             request_path.write_text(json.dumps(document), encoding="utf-8")

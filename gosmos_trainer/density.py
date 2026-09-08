@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from .contract import DENSITY_POLICY, LEGACY_DENSITY_POLICY, SUPERVISION_PROFILE
+from .contract import DENSITY_POLICY, SUPERVISION_PROFILE
 from .dataset import CandidatePool
 
 DENSITY_POLICY_SCHEMA = "gosmos-density-policy/v1"
@@ -107,15 +107,8 @@ _DRAFT_DEFINITION = DensityPolicyDefinition(
     ),
 )
 
-_LEGACY_DEFINITION = replace(
-    _DRAFT_DEFINITION,
-    policy_id=LEGACY_DENSITY_POLICY,
-    lifecycle="controlled_baseline",
-)
-
-LEGACY_SCREEN_GRADIENT_THRESHOLD = "0.0002"
 SOURCE_SCREEN_GRADIENT_THRESHOLD = "0.0008"
-LEGACY_SPLIT_SCALE_DIVISOR = "1.6"
+SOURCE_SPLIT_SCALE_DIVISOR = "1.6"
 ACCELERATED_NEAREST_MAX_DEMANDS = 8192
 ACCELERATED_NEAREST_CANDIDATE_COUNT = 16
 
@@ -561,27 +554,6 @@ def _quaternion_from_frame(
     if quaternion[0] < 0.0:
         quaternion = -quaternion
     return tuple(float(value) for value in quaternion)
-
-
-def _rotate_vector(
-    rotation_wxyz: tuple[float, float, float, float],
-    vector: tuple[float, float, float],
-) -> tuple[float, float, float]:
-    quaternion = _finite_vector(rotation_wxyz, 4, "rotation_wxyz")
-    norm = float(np.linalg.norm(quaternion))
-    if norm <= 1.0e-12:
-        raise DensityContractError("invalid_input", "rotation_wxyz must be nonzero")
-    w, x, y, z = quaternion / norm
-    matrix = np.asarray(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-    result = matrix @ _finite_vector(vector, 3, "vector")
-    return tuple(float(value) for value in result)
 
 
 def _candidate_trainable(
@@ -1543,7 +1515,7 @@ class SourceAwareDensityPolicy:
                                 inherit_appearance_from=parent.stable_id,
                                 inherit_geometry_from=parent.stable_id,
                                 geometry_scale_divisor=(
-                                    float(LEGACY_SPLIT_SCALE_DIVISOR)
+                                    float(SOURCE_SPLIT_SCALE_DIVISOR)
                                     if split
                                     else 1.0
                                 ),
@@ -2137,336 +2109,9 @@ class SourceAwareDensityPolicy:
         )
 
 
-class ControlledLegacyDensityPolicy(SourceAwareDensityPolicy):
-    def __init__(self, definition: DensityPolicyDefinition):
-        super().__init__(definition)
-        self._fingerprint = _sha256(
-            {
-                "schema": "gosmos-controlled-legacy-density/v1",
-                "definition": asdict(definition),
-                "screen_gradient_threshold": LEGACY_SCREEN_GRADIENT_THRESHOLD,
-                "split_scale_divisor": LEGACY_SPLIT_SCALE_DIVISOR,
-                "budget_arbitration": "deterministic_low_pressure_donor",
-            }
-        )
-
-    def plan(
-        self,
-        snapshot: GaussianSnapshot,
-        window: DensityEvidenceWindow | PreparedDensityEvidenceWindow,
-        phase: DensityPhase,
-        budget: BudgetEnvelope,
-        environment_fingerprint: str = "0" * 64,
-        *,
-        trusted_inputs: bool = False,
-    ) -> MutationPlan:
-        _validate_budget(budget)
-        if not trusted_inputs:
-            _validate_snapshot(snapshot)
-        _validate_fingerprint(environment_fingerprint, "environment_fingerprint")
-        expected_phase_flags = {
-            GEOMETRY_BOOTSTRAP: (False, False),
-            JOINT_ALLOCATION: (True, True),
-            SURFACE_REFINEMENT: (False, True),
-        }
-        expected = expected_phase_flags.get(phase.name)
-        if expected is None or expected != (
-            phase.allows_net_densification,
-            phase.allows_budget_neutral_reallocation,
-        ):
-            raise DensityContractError(
-                "phase_invalid", "Density phase permissions do not match the profile"
-            )
-        if isinstance(window, PreparedDensityEvidenceWindow):
-            if not trusted_inputs:
-                _validate_prepared_evidence(snapshot, window.aggregated)
-            _validate_fingerprint(window.fingerprint, "evidence_fingerprint")
-        elif window.fingerprint != self._evidence_fingerprint(snapshot, window):
-            raise DensityContractError(
-                "evidence_fingerprint_mismatch", "Density Evidence fingerprint mismatch"
-            )
-        if len(snapshot.gaussians) > budget.peak:
-            raise DensityContractError(
-                "peak_budget_violation", "Snapshot already exceeds peak budget"
-            )
-
-        aggregated = {
-            item.stable_id: item for item in self.aggregate_evidence(snapshot, window)
-        }
-        snapshot_sha256 = _sha256(
-            [asdict(item) for item in snapshot.gaussians]
-        )
-        input_fingerprint = _sha256(
-            {
-                "schema": "gosmos-density-input/v1",
-                "policy_fingerprint": self.fingerprint,
-                "environment_fingerprint": environment_fingerprint,
-                "snapshot_sha256": snapshot_sha256,
-                "evidence_fingerprint": window.fingerprint,
-                "phase": asdict(phase),
-                "budget": asdict(budget),
-            }
-        )
-        threshold = float(LEGACY_SCREEN_GRADIENT_THRESHOLD)
-        eligible = [
-            evidence
-            for evidence in aggregated.values()
-            if evidence.view_count > 0
-            and evidence.channel(CHANNEL_PRESSURE).support_count > 0
-            and evidence.channel(CHANNEL_PRESSURE).value >= threshold
-        ]
-        eligible.sort(
-            key=lambda item: (
-                -item.channel(CHANNEL_PRESSURE).value,
-                -item.projected_footprint,
-                item.stable_id,
-            )
-        )
-        ordinary_cap = max(
-            1,
-            (
-                len(snapshot.gaussians) * self._definition.mutation_rate_numerator
-                + self._definition.mutation_rate_denominator
-                - 1
-            )
-            // self._definition.mutation_rate_denominator,
-        )
-        mutable = snapshot.by_id()
-        input_ids = set(mutable)
-        operations: list[MutationOperation] = []
-        mutated_parents: set[str] = set()
-        proposal_count = 0
-        can_mutate = phase.allows_budget_neutral_reallocation
-        protected = {item.stable_id for item in eligible[:ordinary_cap]}
-        donor_candidates = (
-            sorted(
-                (
-                    item
-                    for stable_id, item in mutable.items()
-                    if stable_id in input_ids and stable_id not in protected
-                ),
-                key=lambda item: self._legacy_donor_key(
-                    item, aggregated.get(item.metadata.stable_id)
-                ),
-            )
-            if can_mutate
-            else []
-        )
-        donor_cursor = 0
-
-        for evidence in eligible[:ordinary_cap] if can_mutate else ():
-            parent_id = evidence.stable_id
-            parent = mutable.get(parent_id)
-            if parent is None:
-                continue
-            split = evidence.projected_footprint >= float(
-                self._definition.split_footprint_threshold
-            )
-            required_growth = 1
-            donor_id = None
-            if len(mutable) + required_growth > budget.target:
-                if donor_cursor >= len(donor_candidates):
-                    continue
-                donor = donor_candidates[donor_cursor]
-                donor_cursor += 1
-                donor_id = donor.metadata.stable_id
-                mutable.pop(donor_id)
-                operations.append(
-                    MutationOperation(
-                        kind=PRUNE,
-                        reason="legacy_budget_donor",
-                        source_ids=(donor_id,),
-                        output_ids=(),
-                        tier=4,
-                    )
-                )
-
-            children = self._legacy_children(
-                parent, snapshot.cycle + 1, split=split
-            )
-            if split:
-                mutable.pop(parent_id)
-                kind = SPLIT
-                reason = "legacy_screen_gradient_split"
-            else:
-                kind = CLONE
-                reason = "legacy_screen_gradient_clone"
-            for child in children:
-                mutable[child.metadata.stable_id] = child
-            operations.append(
-                MutationOperation(
-                    kind=kind,
-                    reason=reason,
-                    source_ids=(parent_id,),
-                    output_ids=tuple(child.metadata.stable_id for child in children),
-                    tier=3,
-                )
-            )
-            mutated_parents.add(parent_id)
-            proposal_count += 1
-
-        final_gaussians = tuple(
-            sorted(mutable.values(), key=lambda item: item.metadata.stable_id)
-        )
-        operations.sort(
-            key=lambda operation: (
-                operation.tier,
-                MUTATION_KINDS.index(operation.kind),
-                operation.source_ids,
-                operation.output_ids,
-            )
-        )
-        if len(final_gaussians) > budget.target:
-            raise DensityContractError(
-                "target_budget_violation", "Mutation Plan exceeds target budget"
-            )
-        peak = max(len(snapshot.gaussians), len(final_gaussians))
-        if peak > budget.peak:
-            raise DensityContractError(
-                "peak_budget_violation", "Mutation Plan exceeds peak budget"
-            )
-        reason_counts: dict[str, int] = {}
-        for operation in operations:
-            reason_counts[operation.reason] = reason_counts.get(operation.reason, 0) + 1
-        unmet = (
-            tuple(
-                item.stable_id
-                for item in eligible[:ordinary_cap]
-                if item.stable_id not in mutated_parents
-            )
-            if can_mutate
-            else ()
-        )
-        diagnostics = MutationDiagnostics(
-            mutation_cap=ordinary_cap,
-            ordinary_mutations=proposal_count,
-            mandatory_mutations=0,
-            saturation=bool(unmet),
-            unmet_demand_ids=unmet,
-            reason_counts=tuple(sorted(reason_counts.items())),
-        )
-        surface = {
-            "schema": MUTATION_PLAN_SCHEMA,
-            "policy_id": self.policy_id,
-            "policy_fingerprint": self.fingerprint,
-            "environment_fingerprint": environment_fingerprint,
-            "input_fingerprint": input_fingerprint,
-            "cycle": snapshot.cycle,
-            "phase": phase.name,
-            "budget": asdict(budget),
-            "active_before": len(snapshot.gaussians),
-            "active_after": len(final_gaussians),
-            "peak_during_apply": peak,
-            "operations": [asdict(item) for item in operations],
-            "final_gaussians_sha256": (
-                snapshot_sha256
-                if final_gaussians == snapshot.gaussians
-                else _sha256([asdict(item) for item in final_gaussians])
-            ),
-            "diagnostics": asdict(diagnostics),
-        }
-        return MutationPlan(
-            schema=MUTATION_PLAN_SCHEMA,
-            policy_id=self.policy_id,
-            policy_fingerprint=self.fingerprint,
-            environment_fingerprint=environment_fingerprint,
-            input_fingerprint=input_fingerprint,
-            cycle=snapshot.cycle,
-            phase=phase.name,
-            budget=budget,
-            active_before=len(snapshot.gaussians),
-            active_after=len(final_gaussians),
-            peak_during_apply=peak,
-            operations=tuple(operations),
-            final_gaussians=final_gaussians,
-            diagnostics=diagnostics,
-            plan_sha256=_sha256(surface),
-        )
-
-    @staticmethod
-    def _legacy_donor_key(
-        state: GaussianState, evidence: AggregatedGaussianEvidence | None
-    ) -> tuple[float, float, float, str]:
-        pressure = (
-            evidence.channel(CHANNEL_PRESSURE).value
-            if evidence is not None
-            and evidence.channel(CHANNEL_PRESSURE).support_count > 0
-            else -1.0
-        )
-        contribution = evidence.contribution if evidence is not None else 0.0
-        return (
-            pressure,
-            contribution,
-            state.trainable.opacity_logit,
-            state.metadata.stable_id,
-        )
-
-    def _legacy_children(
-        self, parent: GaussianState, cycle: int, *, split: bool
-    ) -> tuple[GaussianState, ...]:
-        if not split:
-            return (self._legacy_child(parent, cycle, 0),)
-        scale = tuple(
-            value / float(LEGACY_SPLIT_SCALE_DIVISOR)
-            for value in parent.trainable.scale
-        )
-        axis = max(range(3), key=lambda index: (parent.trainable.scale[index], -index))
-        offset = [0.0, 0.0, 0.0]
-        offset[axis] = parent.trainable.scale[axis] * 0.5
-        return (
-            self._legacy_child(parent, cycle, 0, scale=scale, local_offset=tuple(offset)),
-            self._legacy_child(
-                parent,
-                cycle,
-                1,
-                scale=scale,
-                local_offset=tuple(-value for value in offset),
-            ),
-        )
-
-    def _legacy_child(
-        self,
-        parent: GaussianState,
-        cycle: int,
-        ordinal: int,
-        *,
-        scale: tuple[float, float, float] | None = None,
-        local_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
-    ) -> GaussianState:
-        offset = _rotate_vector(parent.trainable.rotation_wxyz, local_offset)
-        position = tuple(
-            value + delta for value, delta in zip(parent.trainable.position, offset)
-        )
-        stable_id = _stable_id(
-            self.policy_id,
-            cycle,
-            "legacy_gradient",
-            parent.metadata.stable_id,
-            ordinal,
-        )
-        return replace(
-            parent,
-            trainable=replace(
-                parent.trainable,
-                position=position,
-                scale=scale if scale is not None else parent.trainable.scale,
-            ),
-            metadata=replace(
-                parent.metadata,
-                stable_id=stable_id,
-                lineage=(parent.metadata.stable_id,),
-                born_cycle=cycle,
-                cooldown_until_cycle=cycle,
-                grace_until_cycle=cycle,
-            ),
-        )
-
-
 def load_density_policy(policy_id: str) -> SourceAwareDensityPolicy:
     if policy_id == DENSITY_POLICY:
         return SourceAwareDensityPolicy(_DRAFT_DEFINITION)
-    if policy_id == LEGACY_DENSITY_POLICY:
-        return ControlledLegacyDensityPolicy(_LEGACY_DEFINITION)
     raise DensityContractError(
         "unknown_policy", f"Unsupported Density Policy: {policy_id}"
     )
@@ -2996,6 +2641,284 @@ def checkpoint_bytes(
     ).encode()
 
 
+def _checkpoint_mapping(
+    value: Any, fields: set[str], label: str
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise DensityContractError(
+            "checkpoint_invalid", f"{label} fields do not match the current schema"
+        )
+    return value
+
+
+def _checkpoint_string(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    return value
+
+
+def _checkpoint_sha256(value: Any, label: str) -> str:
+    result = _checkpoint_string(value, label)
+    if len(result) != 64:
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    try:
+        bytes.fromhex(result)
+    except ValueError as error:
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid") from error
+    return result.upper()
+
+
+def _checkpoint_integer(value: Any, label: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    return value
+
+
+def _checkpoint_number(value: Any, label: str, minimum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    result = float(value)
+    if not math.isfinite(result) or (minimum is not None and result < minimum):
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    return result
+
+
+def _checkpoint_vector(value: Any, size: int, label: str) -> None:
+    if not isinstance(value, list) or len(value) != size:
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    for index, component in enumerate(value):
+        _checkpoint_number(component, f"{label}[{index}]")
+
+
+def _validate_checkpoint_channels(value: Any, label: str) -> None:
+    if not isinstance(value, list):
+        raise DensityContractError("checkpoint_invalid", f"{label} is invalid")
+    names: set[str] = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, list) or len(item) != 2:
+            raise DensityContractError(
+                "checkpoint_invalid", f"{label}[{index}] is invalid"
+            )
+        name = _checkpoint_string(item[0], f"{label}[{index}].name")
+        if name in names or name not in CHANNELS:
+            raise DensityContractError(
+                "checkpoint_invalid", f"{label}[{index}].name is invalid"
+            )
+        names.add(name)
+        sample = _checkpoint_mapping(
+            item[1], {"value", "support_count"}, f"{label}[{index}].sample"
+        )
+        _checkpoint_number(sample["value"], f"{label}[{index}].value", 0.0)
+        _checkpoint_integer(
+            sample["support_count"], f"{label}[{index}].support_count"
+        )
+
+
+def _validate_checkpoint_source(value: Any, label: str) -> None:
+    source = _checkpoint_mapping(
+        value,
+        {
+            "source_id",
+            "position",
+            "normal",
+            "tangent",
+            "base_color",
+            "material_index",
+            "priority",
+            "valid",
+            "local_spacing_meters",
+        },
+        label,
+    )
+    _checkpoint_string(source["source_id"], f"{label}.source_id")
+    _checkpoint_vector(source["position"], 3, f"{label}.position")
+    _checkpoint_vector(source["normal"], 3, f"{label}.normal")
+    if source["tangent"] is not None:
+        _checkpoint_vector(source["tangent"], 3, f"{label}.tangent")
+    _checkpoint_vector(source["base_color"], 3, f"{label}.base_color")
+    _checkpoint_integer(source["material_index"], f"{label}.material_index")
+    _checkpoint_number(source["priority"], f"{label}.priority", 0.0)
+    if not isinstance(source["valid"], bool):
+        raise DensityContractError("checkpoint_invalid", f"{label}.valid is invalid")
+    _checkpoint_number(
+        source["local_spacing_meters"], f"{label}.local_spacing_meters", 0.0
+    )
+    if float(source["local_spacing_meters"]) == 0.0:
+        raise DensityContractError(
+            "checkpoint_invalid", f"{label}.local_spacing_meters is invalid"
+        )
+
+
+def _validate_checkpoint_state(value: Any, label: str) -> None:
+    state = _checkpoint_mapping(
+        value, {"trainable", "metadata", "source_valid"}, label
+    )
+    trainable = _checkpoint_mapping(
+        state["trainable"],
+        {"position", "sh_dc", "sh_rest", "opacity_logit", "scale", "rotation_wxyz"},
+        f"{label}.trainable",
+    )
+    _checkpoint_vector(trainable["position"], 3, f"{label}.trainable.position")
+    _checkpoint_vector(trainable["sh_dc"], 3, f"{label}.trainable.sh_dc")
+    if not isinstance(trainable["sh_rest"], list):
+        raise DensityContractError(
+            "checkpoint_invalid", f"{label}.trainable.sh_rest is invalid"
+        )
+    for index, coefficient in enumerate(trainable["sh_rest"]):
+        _checkpoint_number(coefficient, f"{label}.trainable.sh_rest[{index}]")
+    _checkpoint_number(trainable["opacity_logit"], f"{label}.trainable.opacity_logit")
+    _checkpoint_vector(trainable["scale"], 3, f"{label}.trainable.scale")
+    if any(float(component) <= 0.0 for component in trainable["scale"]):
+        raise DensityContractError(
+            "checkpoint_invalid", f"{label}.trainable.scale is invalid"
+        )
+    _checkpoint_vector(
+        trainable["rotation_wxyz"], 4, f"{label}.trainable.rotation_wxyz"
+    )
+
+    metadata = _checkpoint_mapping(
+        state["metadata"],
+        {
+            "stable_id",
+            "lineage",
+            "anchor",
+            "priority",
+            "born_cycle",
+            "cooldown_until_cycle",
+            "grace_until_cycle",
+        },
+        f"{label}.metadata",
+    )
+    _checkpoint_string(metadata["stable_id"], f"{label}.metadata.stable_id")
+    if (
+        not isinstance(metadata["lineage"], list)
+        or any(not isinstance(item, str) or not item for item in metadata["lineage"])
+        or len(metadata["lineage"]) != len(set(metadata["lineage"]))
+    ):
+        raise DensityContractError(
+            "checkpoint_invalid", f"{label}.metadata.lineage is invalid"
+        )
+    anchor = _checkpoint_mapping(
+        metadata["anchor"],
+        {"source_id", "position", "normal", "material_index"},
+        f"{label}.metadata.anchor",
+    )
+    _checkpoint_string(anchor["source_id"], f"{label}.metadata.anchor.source_id")
+    _checkpoint_vector(anchor["position"], 3, f"{label}.metadata.anchor.position")
+    _checkpoint_vector(anchor["normal"], 3, f"{label}.metadata.anchor.normal")
+    _checkpoint_integer(
+        anchor["material_index"], f"{label}.metadata.anchor.material_index"
+    )
+    _checkpoint_number(metadata["priority"], f"{label}.metadata.priority", 0.0)
+    for field in ("born_cycle", "cooldown_until_cycle", "grace_until_cycle"):
+        _checkpoint_integer(metadata[field], f"{label}.metadata.{field}")
+    if not isinstance(state["source_valid"], bool):
+        raise DensityContractError(
+            "checkpoint_invalid", f"{label}.source_valid is invalid"
+        )
+
+
+def _validate_checkpoint_observation(value: Any, label: str) -> None:
+    observation = _checkpoint_mapping(
+        value,
+        {
+            "view_id",
+            "stratum",
+            "stable_id",
+            "visible",
+            "contribution",
+            "projected_footprint",
+            "hard_shell_eligible",
+            "invalid",
+            "redundant",
+            "free_space_cycles",
+            "hard_shell_cycles",
+            "low_utility_cycles",
+            "channels",
+        },
+        label,
+    )
+    for field in ("view_id", "stratum", "stable_id"):
+        _checkpoint_string(observation[field], f"{label}.{field}")
+    for field in ("visible", "hard_shell_eligible", "invalid", "redundant"):
+        if not isinstance(observation[field], bool):
+            raise DensityContractError(
+                "checkpoint_invalid", f"{label}.{field} is invalid"
+            )
+    _checkpoint_number(observation["contribution"], f"{label}.contribution", 0.0)
+    _checkpoint_number(
+        observation["projected_footprint"], f"{label}.projected_footprint", 0.0
+    )
+    for field in ("free_space_cycles", "hard_shell_cycles", "low_utility_cycles"):
+        _checkpoint_integer(observation[field], f"{label}.{field}")
+    _validate_checkpoint_channels(observation["channels"], f"{label}.channels")
+
+
+def _validate_checkpoint_document(document: Mapping[str, Any]) -> None:
+    root = _checkpoint_mapping(
+        document,
+        {
+            "schema",
+            "policy_id",
+            "policy_fingerprint",
+            "environment_fingerprint",
+            "cycle",
+            "snapshot",
+            "evidence",
+            "budget",
+            "rng_state",
+            "checkpoint_sha256",
+        },
+        "checkpoint",
+    )
+    for field in ("policy_id", "rng_state"):
+        _checkpoint_string(root[field], f"checkpoint.{field}")
+    for field in ("policy_fingerprint", "environment_fingerprint", "checkpoint_sha256"):
+        _checkpoint_sha256(root[field], f"checkpoint.{field}")
+    _checkpoint_integer(root["cycle"], "checkpoint.cycle")
+    if not isinstance(root["snapshot"], list) or not root["snapshot"]:
+        raise DensityContractError("checkpoint_invalid", "checkpoint.snapshot is invalid")
+    for index, state in enumerate(root["snapshot"]):
+        _validate_checkpoint_state(state, f"checkpoint.snapshot[{index}]")
+
+    evidence = _checkpoint_mapping(
+        root["evidence"],
+        {"fingerprint", "observations", "surface_demands"},
+        "checkpoint.evidence",
+    )
+    _checkpoint_sha256(evidence["fingerprint"], "checkpoint.evidence.fingerprint")
+    if not isinstance(evidence["observations"], list) or not isinstance(
+        evidence["surface_demands"], list
+    ):
+        raise DensityContractError("checkpoint_invalid", "checkpoint.evidence is invalid")
+    for index, observation in enumerate(evidence["observations"]):
+        _validate_checkpoint_observation(
+            observation, f"checkpoint.evidence.observations[{index}]"
+        )
+    for index, value in enumerate(evidence["surface_demands"]):
+        demand = _checkpoint_mapping(
+            value,
+            {"source", "persistence_cycles", "channels"},
+            f"checkpoint.evidence.surface_demands[{index}]",
+        )
+        _validate_checkpoint_source(
+            demand["source"], f"checkpoint.evidence.surface_demands[{index}].source"
+        )
+        _checkpoint_integer(
+            demand["persistence_cycles"],
+            f"checkpoint.evidence.surface_demands[{index}].persistence_cycles",
+        )
+        _validate_checkpoint_channels(
+            demand["channels"], f"checkpoint.evidence.surface_demands[{index}].channels"
+        )
+
+    budget = _checkpoint_mapping(root["budget"], {"target", "peak"}, "checkpoint.budget")
+    target = _checkpoint_integer(budget["target"], "checkpoint.budget.target", 1)
+    peak = _checkpoint_integer(budget["peak"], "checkpoint.budget.peak", target)
+    if peak < target:
+        raise DensityContractError("checkpoint_invalid", "checkpoint.budget is invalid")
+
+
 def verify_checkpoint(
     content: bytes, policy: SourceAwareDensityPolicy
 ) -> Mapping[str, Any]:
@@ -3007,6 +2930,7 @@ def verify_checkpoint(
         ) from error
     if not isinstance(document, Mapping):
         raise DensityContractError("checkpoint_invalid", "Checkpoint must be an object")
+    _validate_checkpoint_document(document)
     provided = document.get("checkpoint_sha256")
     surface = dict(document)
     surface.pop("checkpoint_sha256", None)

@@ -19,7 +19,7 @@ except (ImportError, OSError):
     torch is not None and torch.cuda.is_available(), "CUDA stack required"
 )
 class RasterCompatibilityTests(unittest.TestCase):
-    def test_standard_ply_loads_and_legacy_rgb_renders(self):
+    def test_standard_ply_loads_and_publishes_geometry_moments(self):
         properties = [
             "x",
             "y",
@@ -48,7 +48,7 @@ class RasterCompatibilityTests(unittest.TestCase):
         vertex["rot_0"] = 1.0
 
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "legacy.ply"
+            path = Path(temporary) / "standard_graphdeco.ply"
             PlyData([PlyElement.describe(vertex, "vertex")]).write(path)
             model = GaussianModel(0)
             model.load_ply(path)
@@ -81,11 +81,44 @@ class RasterCompatibilityTests(unittest.TestCase):
             model,
             pipeline,
             torch.zeros(3, dtype=torch.float32, device="cuda"),
+            geometry_moments=True,
         )
 
+        self.assertEqual(
+            {
+                "render",
+                "viewspace_points",
+                "visibility_filter",
+                "radii",
+                "depth",
+                "geometry_moments",
+                "alpha",
+                "inverse_depth_moment",
+                "normal_moment",
+                "inverse_depth_second_moment",
+                "attribution",
+            },
+            set(output),
+        )
         self.assertEqual(output["render"].shape, (3, 33, 33))
+        self.assertEqual(output["geometry_moments"].shape, (6, 33, 33))
+        self.assertEqual(output["alpha"].shape, (1, 33, 33))
+        self.assertEqual(output["inverse_depth_moment"].shape, (1, 33, 33))
+        self.assertEqual(output["normal_moment"].shape, (3, 33, 33))
+        self.assertEqual(
+            output["inverse_depth_second_moment"].shape,
+            (1, 33, 33),
+        )
+        self.assertEqual(
+            {
+                "visibility",
+                "contribution",
+                "projected_footprint",
+                "means2D",
+            },
+            set(output["attribution"]),
+        )
         self.assertGreater(output["radii"][0].item(), 0)
-        self.assertNotIn("geometry_moments", output)
 
 
 if __name__ == "__main__":

@@ -7,11 +7,14 @@ from gosmos_trainer.contract import (
     CAPABILITIES_SCHEMA,
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
+    DENSITY_POLICIES,
+    DENSITY_POLICY,
     OUTPUT_PROFILE,
-    LEGACY_DENSITY_POLICY,
     RGB_ONLY_SUPERVISION_PROFILE,
     REQUEST_SCHEMA,
     SEED_SET_REFERENCE_SCHEMA,
+    SUPERVISION_PROFILE,
+    SUPPORTED_TRAINING_VARIANTS,
     ContractError,
     request_sha256,
     validate_request,
@@ -88,6 +91,13 @@ class TrainerRequestTests(unittest.TestCase):
             validate_request(document)
         self.assertEqual("unknown_field", raised.exception.code)
 
+        document = make_request()
+        document["extensions"]["legacy_backend"] = "graphdeco"
+        document["request_sha256"] = request_sha256(document)
+        with self.assertRaisesRegex(ContractError, "unknown fields") as raised:
+            validate_request(document)
+        self.assertEqual("unknown_field", raised.exception.code)
+
     def test_version_and_hash_shape_are_required(self) -> None:
         document = make_request()
         document["schema"] = "gosmos-trainer-request/v2"
@@ -116,14 +126,23 @@ class TrainerRequestTests(unittest.TestCase):
             validate_request(make_request(), capabilities)
         self.assertEqual("unsupported_capability", raised.exception.code)
 
-    def test_only_sealed_benchmark_variant_combinations_are_accepted(self) -> None:
-        document = make_request()
-        document["training"]["supervision_profile"] = RGB_ONLY_SUPERVISION_PROFILE
-        document["training"]["density_policy"] = LEGACY_DENSITY_POLICY
-        document["request_sha256"] = request_sha256(document)
-        with self.assertRaises(ContractError) as raised:
+    def test_supported_training_variants_are_the_exact_current_matrix(self) -> None:
+        self.assertEqual((DENSITY_POLICY,), DENSITY_POLICIES)
+        self.assertEqual(
+            (
+                (SUPERVISION_PROFILE, DENSITY_POLICY),
+                (RGB_ONLY_SUPERVISION_PROFILE, DENSITY_POLICY),
+            ),
+            SUPPORTED_TRAINING_VARIANTS,
+        )
+        for supervision_profile in (
+            SUPERVISION_PROFILE,
+            RGB_ONLY_SUPERVISION_PROFILE,
+        ):
+            document = make_request()
+            document["training"]["supervision_profile"] = supervision_profile
+            document["request_sha256"] = request_sha256(document)
             validate_request(document)
-        self.assertEqual("unsupported_variant", raised.exception.code)
 
     def test_versioned_seed_set_reference_is_validated(self) -> None:
         document = make_request()
@@ -164,13 +183,33 @@ class EventWriterTests(unittest.TestCase):
     def test_event_stream_is_ndjson_and_terminal_is_unique(self) -> None:
         stream = io.StringIO()
         writer = EventWriter(stream)
-        writer.emit("progress", {"phase": "bootstrap", "completed": 1, "total": 10})
-        writer.emit("terminal", {"status": "succeeded", "exit_code": 0})
+        writer.emit("progress", {"completed": 1, "total": 10})
+        writer.emit(
+            "terminal",
+            {
+                "status": "succeeded",
+                "exit_code": 0,
+                "ply": "out/point_cloud.ply",
+                "result": "out/trainer-result.json",
+            },
+        )
         events = [json.loads(line) for line in stream.getvalue().splitlines()]
         self.assertEqual([1, 2], [event["sequence"] for event in events])
         self.assertEqual("terminal", events[-1]["type"])
         with self.assertRaises(EventProtocolError):
             writer.emit("terminal", {"status": "failed", "exit_code": 2})
+
+    def test_event_payload_requires_the_exact_current_shape(self) -> None:
+        invalid_events = (
+            ("progress", {"phase": "bootstrap", "completed": 1, "total": 10}),
+            ("metric", {"update": 1, "loss": 0.25}),
+            ("failure", {"code": "failed", "message": "failure"}),
+            ("terminal", {"status": "succeeded", "exit_code": 0}),
+        )
+        for event_type, payload in invalid_events:
+            with self.subTest(event_type=event_type):
+                with self.assertRaises(EventProtocolError):
+                    EventWriter(io.StringIO()).emit(event_type, payload)
 
 
 if __name__ == "__main__":

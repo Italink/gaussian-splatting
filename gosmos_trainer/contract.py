@@ -32,12 +32,10 @@ SUPERVISION_PROFILE = "gosmos-exact-geometry/draft-1"
 RGB_ONLY_SUPERVISION_PROFILE = "gosmos-rgb-only-controlled/draft-1"
 SUPERVISION_PROFILES = (SUPERVISION_PROFILE, RGB_ONLY_SUPERVISION_PROFILE)
 DENSITY_POLICY = "gosmos-source-aware-density/draft-1"
-LEGACY_DENSITY_POLICY = "gosmos-legacy-density-controlled/draft-1"
-DENSITY_POLICIES = (DENSITY_POLICY, LEGACY_DENSITY_POLICY)
+DENSITY_POLICIES = (DENSITY_POLICY,)
 SUPPORTED_TRAINING_VARIANTS = (
     (SUPERVISION_PROFILE, DENSITY_POLICY),
     (RGB_ONLY_SUPERVISION_PROFILE, DENSITY_POLICY),
-    (SUPERVISION_PROFILE, LEGACY_DENSITY_POLICY),
 )
 
 _TOP_LEVEL_FIELDS = {
@@ -114,6 +112,11 @@ def _require_sha256(parent: Mapping[str, Any], name: str) -> str:
 def _require_exact_fields(
     parent: Mapping[str, Any], expected: set[str], context: str
 ) -> None:
+    missing = sorted(expected - set(parent))
+    if missing:
+        raise ContractError(
+            "missing_field", f"{context} is missing fields: {', '.join(missing)}"
+        )
     unknown = sorted(set(parent) - expected)
     if unknown:
         raise ContractError(
@@ -296,6 +299,14 @@ def validate_request(
     extensions = document.get("extensions", {})
     if not isinstance(extensions, Mapping):
         raise ContractError("invalid_field", "extensions must be an object")
+    unknown_extensions = sorted(
+        set(extensions) - {"initialization", "view_split_policy"}
+    )
+    if unknown_extensions:
+        raise ContractError(
+            "unknown_field",
+            f"extensions contains unknown fields: {', '.join(unknown_extensions)}",
+        )
     initialization_schema = _validate_initialization_extension(extensions)
     _validate_view_split_policy_extension(extensions)
 

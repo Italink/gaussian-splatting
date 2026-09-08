@@ -197,6 +197,6 @@ def build_capabilities(
             environment_value.get("imports_ok")
             and environment_value.get("cuda_available")
             and environment_value.get("smoke_ok")
-            and environment_value.get("rasterizer_contract_ok", True)
+            and environment_value.get("rasterizer_contract_ok")
         ),
     }

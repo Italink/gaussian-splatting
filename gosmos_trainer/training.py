@@ -34,7 +34,6 @@ from .density import (
     CandidateSource,
     CompactAggregatedEvidence,
     GaussianMetadata,
-    GaussianObservation,
     SignalSample,
     SurfaceDemand,
     candidate_sources_from_pool,
@@ -965,12 +964,6 @@ class _SurfaceBatchCache:
         )
 
 
-def _surface_batch(
-    model: Any, metadata: tuple[GaussianMetadata, ...], torch: Any
-) -> SurfaceBatch:
-    return _SurfaceBatchCache(torch).get(model, metadata)
-
-
 def _density_cycle_update_indices(
     profile: ExactGeometrySupervisionProfile,
     total_updates: int,
@@ -1471,63 +1464,6 @@ def _attribution(rendered: dict[str, Any]) -> RasterAttribution:
     )
 
 
-def _diagnostic_value(result: SupervisionResult, name: str) -> SignalSample:
-    diagnostic = result.diagnostic(name)
-    return SignalSample(float(diagnostic.value.item()), diagnostic.support_count)
-
-
-def _observations(
-    result: SupervisionResult,
-    metadata: tuple[GaussianMetadata, ...],
-    camera_index: int,
-) -> tuple[GaussianObservation, ...]:
-    gaussian = result.evidence.gaussian
-    pressure = gaussian.optimization_pressure().cpu().numpy()
-    visibility = gaussian.visibility.cpu().numpy()
-    contribution = gaussian.contribution.cpu().numpy()
-    footprint = gaussian.projected_footprint.cpu().numpy()
-    hard_shell = gaussian.hard_shell_eligible.cpu().numpy()
-    surface_distance = gaussian.surface_distance_meters.cpu().numpy()
-    evidence_terms = {channel.name for channel in result.evidence.pixel_channels}
-
-    def evidence_value(term: str) -> SignalSample:
-        if term not in evidence_terms:
-            return SignalSample(0.0, 0)
-        return _diagnostic_value(result, term)
-
-    channels = (
-        ("rgb", evidence_value("rgb_l1")),
-        ("coverage", evidence_value("coverage")),
-        ("depth", evidence_value("depth_moment")),
-        ("normal", evidence_value("normal_moment")),
-    )
-    observations = []
-    for index, item in enumerate(metadata):
-        row_channels = channels + (
-            ("shell", SignalSample(float(surface_distance[index]), 1)),
-            ("free_space", evidence_value("free_space")),
-            ("optimization_pressure", SignalSample(float(pressure[index]), 1)),
-        )
-        observations.append(
-            GaussianObservation(
-                view_id=f"view_{camera_index:06d}",
-                stratum="silhouette" if camera_index % 2 else "global",
-                stable_id=item.stable_id,
-                visible=bool(visibility[index]),
-                contribution=float(contribution[index]),
-                projected_footprint=float(footprint[index]),
-                hard_shell_eligible=bool(hard_shell[index]),
-                invalid=False,
-                redundant=False,
-                free_space_cycles=0,
-                hard_shell_cycles=0,
-                low_utility_cycles=0,
-                channels=row_channels,
-            )
-        )
-    return tuple(observations)
-
-
 class _DensityEvidenceAccumulator:
     _DIAGNOSTIC_TERMS = (
         (CHANNEL_RGB, "rgb_l1"),
@@ -1816,8 +1752,26 @@ def _load_checkpoint(
         raise TrainingError(
             "checkpoint_invalid", f"Unable to read checkpoint: {error}"
         ) from error
+    expected_fields = {
+        "schema",
+        "compatibility",
+        "compatibility_sha256",
+        "update",
+        "model",
+        "metadata",
+        "appearance_reference_colors",
+        "exposure",
+        "exposure_mapping",
+        "peak_gaussians",
+        "final_loss",
+        "python_random_state",
+        "numpy_random_state",
+        "torch_random_state",
+        "cuda_random_state",
+    }
     if (
         not isinstance(payload, dict)
+        or set(payload) != expected_fields
         or payload.get("schema") != TRAINING_CHECKPOINT_PAYLOAD
     ):
         raise TrainingError(
@@ -1844,6 +1798,7 @@ def _load_checkpoint(
     ):
         raise TrainingError("checkpoint_invalid", "Checkpoint metadata is invalid")
     exposure = payload.get("exposure")
+    exposure_mapping = payload.get("exposure_mapping")
     if not isinstance(exposure, torch.Tensor) or exposure.shape != (
         len(camera_infos),
         3,
@@ -1852,8 +1807,49 @@ def _load_checkpoint(
         raise TrainingError(
             "checkpoint_invalid", "Checkpoint exposure state is invalid"
         )
+    if (
+        not isinstance(exposure_mapping, dict)
+        or any(
+            not isinstance(name, str)
+            or not name
+            or isinstance(index, bool)
+            or not isinstance(index, int)
+            or not 0 <= index < len(camera_infos)
+            for name, index in exposure_mapping.items()
+        )
+        or len(set(exposure_mapping.values())) != len(exposure_mapping)
+    ):
+        raise TrainingError(
+            "checkpoint_invalid", "Checkpoint exposure mapping is invalid"
+        )
+    peak_gaussians = payload.get("peak_gaussians")
+    final_loss = payload.get("final_loss")
+    if (
+        isinstance(peak_gaussians, bool)
+        or not isinstance(peak_gaussians, int)
+        or peak_gaussians < len(metadata)
+        or peak_gaussians > compatibility["budget"]["peak"]
+        or isinstance(final_loss, bool)
+        or not isinstance(final_loss, (int, float))
+        or not math.isfinite(float(final_loss))
+        or float(final_loss) < 0.0
+    ):
+        raise TrainingError(
+            "checkpoint_invalid", "Checkpoint result state is invalid"
+        )
+    appearance_reference_colors = payload.get("appearance_reference_colors")
+    if (
+        not isinstance(appearance_reference_colors, torch.Tensor)
+        or appearance_reference_colors.shape != (len(metadata), 3)
+        or not torch.isfinite(appearance_reference_colors).all().item()
+        or (appearance_reference_colors < 0.0).any().item()
+        or (appearance_reference_colors > 1.0).any().item()
+    ):
+        raise TrainingError(
+            "checkpoint_invalid", "Checkpoint appearance reference is invalid"
+        )
     model._exposure = torch.nn.Parameter(exposure.cuda().requires_grad_(True))
-    model.exposure_mapping = dict(payload.get("exposure_mapping", {}))
+    model.exposure_mapping = dict(exposure_mapping)
     model.pretrained_exposures = None
     try:
         model.restore(payload["model"], training_arguments)
@@ -1867,28 +1863,12 @@ def _load_checkpoint(
         raise TrainingError(
             "checkpoint_invalid", f"Unable to restore checkpoint state: {error}"
         ) from error
-    appearance_reference_colors = payload.get("appearance_reference_colors")
-    if appearance_reference_colors is None:
-        appearance_reference_colors = (
-            model.get_features_dc[:, 0, :].detach() * _SH_C0 + 0.5
-        ).clamp(0.0, 1.0)
-    elif (
-        not isinstance(appearance_reference_colors, torch.Tensor)
-        or appearance_reference_colors.shape != (len(metadata), 3)
-        or not torch.isfinite(appearance_reference_colors).all().item()
-        or (appearance_reference_colors < 0.0).any().item()
-        or (appearance_reference_colors > 1.0).any().item()
-    ):
-        raise TrainingError(
-            "checkpoint_invalid", "Checkpoint appearance reference is invalid"
-        )
-    else:
-        appearance_reference_colors = appearance_reference_colors.cuda()
+    appearance_reference_colors = appearance_reference_colors.cuda()
     return (
         metadata,
         update,
-        int(payload.get("peak_gaussians", len(metadata))),
-        float(payload.get("final_loss", math.nan)),
+        peak_gaussians,
+        float(final_loss),
         appearance_reference_colors,
     )
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import unittest
 from dataclasses import replace
@@ -7,7 +8,6 @@ import numpy as np
 
 from gosmos_trainer.contract import (
     DENSITY_POLICY,
-    LEGACY_DENSITY_POLICY,
     SUPERVISION_PROFILE,
 )
 from gosmos_trainer.dataset import CandidatePool
@@ -985,148 +985,6 @@ class DensityPolicyTests(unittest.TestCase):
         self.assertNotEqual(first.to_bytes(), different_environment.to_bytes())
 
 
-class ControlledLegacyDensityTests(unittest.TestCase):
-    def setUp(self):
-        self.policy = load_density_policy(LEGACY_DENSITY_POLICY)
-        self.snapshot = _mature(
-            self.policy.initialize(_candidate_pool(), BudgetEnvelope(3, 4))
-        )
-
-    def test_initial_candidate_admission_matches_source_aware_policy(self):
-        source_aware = load_density_policy(DENSITY_POLICY).initialize(
-            _candidate_pool(), BudgetEnvelope(3, 4)
-        )
-        source_trainables = {
-            item.metadata.anchor.source_id: item.trainable
-            for item in source_aware.gaussians
-        }
-        legacy_trainables = {
-            item.metadata.anchor.source_id: item.trainable
-            for item in self.snapshot.gaussians
-        }
-        self.assertEqual(source_trainables, legacy_trainables)
-        self.assertNotEqual(DENSITY_POLICY, self.policy.policy_id)
-        self.assertEqual(64, len(self.policy.fingerprint))
-
-    def test_gradient_only_reallocation_is_deterministic_and_budget_bounded(self):
-        highest = self.snapshot.gaussians[0].metadata.stable_id
-        overrides = {
-            item.metadata.stable_id: {
-                CHANNEL_PRESSURE: 1.0 if item.metadata.stable_id == highest else 0.0
-            }
-            for item in self.snapshot.gaussians
-        }
-        first = self.policy.plan(
-            self.snapshot,
-            _window(self.policy, self.snapshot, overrides),
-            _joint(),
-            BudgetEnvelope(3, 4),
-        )
-        second = self.policy.plan(
-            self.snapshot,
-            _window(self.policy, self.snapshot, overrides, reverse=True),
-            _joint(),
-            BudgetEnvelope(3, 4),
-        )
-        self.assertEqual(first.to_bytes(), second.to_bytes())
-        self.assertEqual((3, 3), (first.active_after, first.peak_during_apply))
-        self.assertEqual(1, first.diagnostics.ordinary_mutations)
-        self.assertTrue(any(item.kind == CLONE for item in first.operations))
-        self.assertTrue(any(item.kind == PRUNE for item in first.operations))
-
-    def test_bootstrap_and_subthreshold_pressure_do_not_mutate(self):
-        overrides = {
-            item.metadata.stable_id: {CHANNEL_PRESSURE: 0.0001}
-            for item in self.snapshot.gaussians
-        }
-        window = _window(self.policy, self.snapshot, overrides)
-        for phase in (_bootstrap(), _joint()):
-            plan = self.policy.plan(
-                self.snapshot, window, phase, BudgetEnvelope(3, 4)
-            )
-            self.assertEqual(0, plan.diagnostics.ordinary_mutations)
-            self.assertEqual((), plan.operations)
-
-    def test_large_footprint_uses_legacy_split_without_exceeding_budget(self):
-        highest = self.snapshot.gaussians[0].metadata.stable_id
-        overrides = {
-            highest: {CHANNEL_PRESSURE: 1.0, "footprint": 20.0},
-        }
-        plan = self.policy.plan(
-            self.snapshot,
-            _window(self.policy, self.snapshot, overrides),
-            _joint(),
-            BudgetEnvelope(3, 4),
-        )
-        split = next(item for item in plan.operations if item.kind == SPLIT)
-        self.assertEqual((highest,), split.source_ids)
-        self.assertEqual(2, len(split.output_ids))
-        self.assertEqual((3, 3), (plan.active_after, plan.peak_during_apply))
-
-    def test_multiple_mutations_produce_atomically_valid_plan(self):
-        count = 20
-        candidates = CandidatePool(
-            np.array([[index * 0.01, 0.0, 0.0] for index in range(count)]),
-            np.array([[0.0, 0.0, 1.0]] * count),
-            np.array([[64, 64, 64]] * count, dtype=np.uint8),
-            np.zeros(count, dtype=np.int64),
-            np.full(count, 0.5),
-        )
-        snapshot = _mature(
-            self.policy.initialize(candidates, BudgetEnvelope(count, count + 2))
-        )
-        overrides = {
-            item.metadata.stable_id: {CHANNEL_PRESSURE: 1.0}
-            for item in snapshot.gaussians
-        }
-        plan = self.policy.plan(
-            snapshot,
-            _window(self.policy, snapshot, overrides),
-            _joint(),
-            BudgetEnvelope(count, count + 2),
-        )
-
-        final = validate_mutation_plan(
-            plan,
-            tuple(item.metadata.stable_id for item in snapshot.gaussians),
-        )
-
-        self.assertEqual(count, len(final))
-        self.assertEqual(2, plan.diagnostics.ordinary_mutations)
-
-    def test_donor_ranking_is_computed_once_per_candidate(self):
-        count = 100
-        candidates = CandidatePool(
-            np.array([[index * 0.01, 0.0, 0.0] for index in range(count)]),
-            np.array([[0.0, 0.0, 1.0]] * count),
-            np.array([[64, 64, 64]] * count, dtype=np.uint8),
-            np.zeros(count, dtype=np.int64),
-            np.full(count, 0.5),
-        )
-        snapshot = _mature(
-            self.policy.initialize(candidates, BudgetEnvelope(count, count + 10))
-        )
-        overrides = {
-            item.metadata.stable_id: {CHANNEL_PRESSURE: 1.0}
-            for item in snapshot.gaussians
-        }
-
-        with patch.object(
-            self.policy,
-            "_legacy_donor_key",
-            wraps=self.policy._legacy_donor_key,
-        ) as donor_key:
-            plan = self.policy.plan(
-                snapshot,
-                _window(self.policy, snapshot, overrides),
-                _joint(),
-                BudgetEnvelope(count, count + 10),
-            )
-
-        self.assertEqual(10, plan.diagnostics.ordinary_mutations)
-        self.assertEqual(count - 10, donor_key.call_count)
-
-
 class DensityCheckpointAndAtomicApplyTests(unittest.TestCase):
     def test_checkpoint_preserves_metadata_evidence_budget_and_rng(self):
         policy = load_density_policy(DENSITY_POLICY)
@@ -1160,6 +1018,44 @@ class DensityCheckpointAndAtomicApplyTests(unittest.TestCase):
         tampered["budget"]["target"] = 99
         with self.assertRaises(DensityContractError):
             verify_checkpoint(json.dumps(tampered).encode(), policy)
+
+    def test_checkpoint_requires_exact_current_shapes(self):
+        policy = load_density_policy(DENSITY_POLICY)
+        snapshot = _mature(policy.initialize(_candidate_pool(), BudgetEnvelope(3, 4)))
+        window = _window(policy, snapshot)
+        source = json.loads(
+            checkpoint_bytes(
+                snapshot, window, BudgetEnvelope(3, 4), policy, "rng-state-v1"
+            )
+        )
+
+        def reseal(document):
+            surface = dict(document)
+            surface.pop("checkpoint_sha256", None)
+            encoded = json.dumps(
+                surface, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode()
+            document["checkpoint_sha256"] = hashlib.sha256(encoded).hexdigest().upper()
+            return json.dumps(document, separators=(",", ":")).encode()
+
+        mutations = (
+            lambda document: document.__setitem__("legacy_backend", "graphdeco"),
+            lambda document: document["snapshot"][0].__setitem__("legacy_id", 7),
+            lambda document: document["snapshot"][0]["trainable"].__setitem__(
+                "legacy_scale", [1.0, 1.0, 1.0]
+            ),
+            lambda document: document["snapshot"][0]["metadata"].__setitem__(
+                "legacy_parent", None
+            ),
+            lambda document: document["evidence"].__setitem__("legacy_window", []),
+            lambda document: document["budget"].__setitem__("legacy_peak", 4),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                document = json.loads(json.dumps(source))
+                mutate(document)
+                with self.assertRaises(DensityContractError):
+                    verify_checkpoint(reseal(document), policy)
 
     def test_atomic_apply_migrates_kept_optimizer_rows_and_zeros_new_rows(self):
         policy = load_density_policy(DENSITY_POLICY)
