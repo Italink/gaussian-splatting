@@ -25,7 +25,7 @@ Trainer capability 现在声明 `rasterizers = ["gosmos-raster-moments/v1"]`。p
 - Checkpoint 保存 stable IDs、lineage、anchors、priority、cooldown/grace、evidence window、budget、environment fingerprint 与 RNG state；相同输入可重放 byte-equivalent ordered plan。
 - `apply_mutation_plan` 先验证纯 NumPy candidate state；`density_torch.apply_plan_to_gaussian_model` 再原子替换真实 `GaussianModel` parameter groups 并迁移 Adam state。失败完整 rollback。内部 metadata 与 optimizer evidence 不进入 standard Graphdeco PLY。
 
-`gosmos_trainer.dataset` 是 `gosmos-model-to-gs/v1` 的唯一 Trainer-side Dataset authority。它不调用 Graphdeco COLMAP/Blender reader，也不估计 camera、depth、Coverage 或 material semantics。
+`gosmos_trainer.dataset` 是 `gosmos-model-to-gs/v2` 的唯一 Trainer-side Dataset authority。它不调用 Graphdeco COLMAP/Blender reader，也不估计 camera、depth、Coverage 或 material semantics。旧 v1 Dataset 明确拒绝，不迁移或回退。
 
 ## Loading contract
 
@@ -39,11 +39,11 @@ nearest = dataset.surface_query.nearest(points_training_meters[0])
 
 `load_dataset` 在返回前执行以下 fail-fast validation：
 
-- `manifest.json` 是 `complete` commit marker，schema 与 field set 精确匹配 v1。
+- `manifest.json` 是 `complete` commit marker，schema 与 field set 精确匹配 v2。
 - 所有 artifact path 保持在 Dataset root 内，size、SHA-256 与 `dataset_sha256` 全部重算。
-- `camera_index`、view paths 与 `inverse_depth_scale` 参与 metadata hash，不允许静默重映射。
+- `camera_index`、view paths、`inverse_depth_scale` 与必需的 `color_decode_scale` 参与 metadata hash，不允许静默重映射。
 - PNG 必须是 non-interlaced raw linear 16-bit grayscale/RGBA；CRC、critical chunks、gamma、dimensions 与 channels 均验证。
-- `Q/C/D/N` 满足 premultiplied bounds、`C=0` exact free-space 与 foreground positive inverse-Z。
+- `Q/C/D/N` 满足 scaled premultiplied bounds、`C=0` exact free-space 与 foreground positive inverse-Z。`color_decode_scale >= 1` 是 per-view linear RGB scale；RGB16 解码后乘此 scale，Coverage 不缩放，保留包含光照的 HDR radiance。
 - camera rotation、center、translation、pixel convention 与 UE cm ↔ training meter transform 通过 round-trip invariant。
 - `surface.ply` 与 `initial_points.ply` 只接受精确的 versioned ASCII properties；invalid index、material reference、non-finite/degenerate geometry 被拒绝。
 
@@ -53,7 +53,7 @@ nearest = dataset.surface_query.nearest(points_training_meters[0])
 
 - `ViewTargets`：linear premultiplied color `Q`、Coverage `C`、premultiplied inverse-Z `D`、camera-facing normal moment `N`。
 - `Camera`：exact PINHOLE intrinsics/extrinsics，以及 `ray`、`project`、positive-depth utilities。
-- `CandidatePool`：ordered position、normal、RGB、material index 与 neutral priority extension。
+- `CandidatePool`：ordered position、normal、float32 linear RGB、material index 与 neutral priority extension。RGB 有限且非负，可以大于 1；Initial Points PLY 的 uint8 RGB 只在加载边界归一化一次。
 - `SurfaceQuery`：unsigned meter point-to-triangle distance、nearest triangle、barycentric、reference normal 与 material index。
 
 `SurfaceQuery` 使用 deterministic median BVH；相同距离按最低 triangle index tie-break，并提供 `nearest_brute_force` 作为 CPU reference。
@@ -82,7 +82,21 @@ Split 是 adapter contract 的 deterministic derivation，不修改 exported cam
 
 ## Canonical fixtures
 
-- `tests/fixtures/gosmos_model_to_gs_v1`：由 UE `FGosmosDatasetWriter` 实际发布的完整 2×2 Dataset。
+- `tests/fixtures/gosmos_model_to_gs_v2`：由 UE `FGosmosDatasetWriter` 实际发布的完整 2×2 Dataset，包含 color decode scale 与对应 metadata hash。
 - `tests/fixtures/png_moments_v1`：包含 subpixel Coverage、normal bias、inverse-Z 与 exact `C=0` free-space 的 raw PNG16 moments。
 
 这些 fixtures 是后续 Rasterizer、Supervision Profile、Density Policy 与 Benchmark conformance tests 的共享输入。
+
+## 2026-10-02 正确性修复
+
+- RGB 与 Geometry Moments 两条 render path 均保留 linear HDR，不再 upper clamp 到 1；Surface Demand 的 color averaging 同样保留 HDR。
+- Surface Shell 在每次 Exact evaluation 使用当前 XYZ 到 continuous triangle 的 unsigned nearest distance；前一次 triangle 仅作为 BVH search seed，仍验证完整 hierarchy。XYZ 可独立优化，切向移动不会被固定 anchor point 牵制。
+- Packed host cache 保留 PNG16 normal 的全部 uint16 precision，strategy 为 `cpu_packed`。64 个 1024² view 的 resident host storage 从 832 MiB 增至 1 GiB。
+- Compact Density 保留 hard-shell eligibility、invalid、free-space evidence 与 persistence counters；Bootstrap 和 Refinement 同样执行 safety cycle，net growth 仍只允许 Joint Allocation。Grace/cooldown、mandatory prune、donor-first RESEED 与 target/peak budget 都参与 plan。
+- Per-Gaussian free-space evidence 从 exact `C=0` pixel 的 alpha 对 opacity logit 的 derivative 得到，按 opacity 与 compositing contribution 归一化；不会把全图平均 residual 分配给所有 Gaussian。Policy 要求 normalized evidence 至少 0.05、连续两个 cycle，并遵守 grace/cooldown。
+- 新生成的 child 执行 source surface projection，更新 anchor；保留的 Gaussian 参数与 Adam moments 不被该操作重置。最终 checkpoint/PLY 导出前检查 finite parameters 与 hard Surface Shell，违规状态不发布成功结果。
+- Training checkpoint payload 为 `gosmos-training-checkpoint-payload/v2`，保存 pending evidence window、Density persistence 与 Surface Demand history。旧 payload 明确拒绝，需重新训练。
+
+Native extension 新增 `query_surface`，以 float64 geometry 执行 BVH nearest query，并保留最低 triangle ID 的 deterministic tie-break。需要重新 build bundled `diff-gaussian-rasterization` 才能使用 CUDA query；缺少该入口时使用 exact CPU query，结果语义相同但开销较大。2026-10-02 已在本机 Python 3.10 / PyTorch 2.7.1+cu128 / RTX 5090 D 环境完成 build 与 CUDA regression tests。
+
+131 项 Gosmos tests 通过，包括 HDR render/backward、packed normal、CPU/CUDA nearest-query differential、Density safety、Adam migration、checkpoint/resume 与 standard PLY smoke。历史 v1 geometry workload 的局部 query timing 不代表 current v2 的 7000-update quality/performance acceptance。

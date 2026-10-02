@@ -24,7 +24,7 @@ from .contract import (
 )
 from .surface import SurfaceMesh, SurfaceQuery
 
-COLOR_ENCODING = "png-rgba16-linear-premultiplied-q-coverage"
+COLOR_ENCODING = "png-rgba16-linear-scaled-premultiplied-q-coverage"
 COVERAGE_ENCODING = "png-g16-linear-coverage"
 GEOMETRY_ENCODING = "png-rgba16-linear-biased-snorm-normal-inverse-z"
 CAMERA_SCHEMA = "gosmos-exact-cameras/v1"
@@ -150,6 +150,7 @@ class ViewRecord:
     geometry_path: str
     inverse_depth_scale: float
     split: str
+    color_decode_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -816,7 +817,7 @@ def _load_surface(root: Path, material_count: int) -> SurfaceMesh:
         ]
         if any(value < 0 or value > 255 for value in color_values):
             _fail("dataset_invalid", f"surface color {index} is out of range")
-        colors[index] = color_values
+        colors[index] = np.asarray(color_values, dtype=np.float32) / 255.0
     triangles = np.empty((face_count, 3), dtype=np.int64)
     material_indices = np.empty(face_count, dtype=np.int64)
     for index in range(face_count):
@@ -866,7 +867,7 @@ def load_candidate_pool(path: Path, material_count: int) -> CandidatePool:
         _fail("dataset_invalid", "initial_points.ply element count is invalid")
     positions = np.empty((count, 3), dtype=np.float64)
     normals = np.empty((count, 3), dtype=np.float64)
-    colors = np.empty((count, 3), dtype=np.uint8)
+    colors = np.empty((count, 3), dtype=np.float32)
     material_indices = np.empty(count, dtype=np.int64)
     priorities = np.empty(count, dtype=np.float64)
     for index in range(count):
@@ -884,7 +885,7 @@ def load_candidate_pool(path: Path, material_count: int) -> CandidatePool:
         ]
         if any(value < 0 or value > 255 for value in color_values):
             _fail("dataset_invalid", f"candidate color {index} is out of range")
-        colors[index] = color_values
+        colors[index] = np.asarray(color_values, dtype=np.float32) / 255.0
         material_indices[index] = _parse_int(fields[9], f"candidate material {index}")
         priorities[index] = _parse_float(fields[10], f"candidate priority {index}")
     if (
@@ -1006,7 +1007,7 @@ def _decode_view(
     )
     unit = 1.0 / 65535.0
     coverage = packed.coverage.astype(np.float32) * unit
-    premultiplied_color = packed.color.astype(np.float32) * unit
+    premultiplied_color = packed.color.astype(np.float32) * (unit * record.color_decode_scale)
     premultiplied_normal = (
         packed.geometry[..., :3].astype(np.float32) * (2.0 * unit) - 1.0
     )
@@ -1052,7 +1053,8 @@ def _dataset_hash_surface(
     for view in views:
         surface += (
             f"\nview:{view.camera_index}:{view.color_path}:{view.coverage_path}:"
-            f"{view.geometry_path}:{format(view.inverse_depth_scale, '.17g')}"
+            f"{view.geometry_path}:{format(view.inverse_depth_scale, '.17g')}:"
+            f"{format(view.color_decode_scale, '.17g')}"
         )
     for relative_path in sorted(file_hashes):
         surface += f"\n{relative_path}:{file_hashes[relative_path]}"
@@ -1169,7 +1171,7 @@ def load_dataset(
             )
         _exact_fields(
             value,
-            {"camera_index", "color", "coverage", "geometry", "inverse_depth_scale"},
+            {"camera_index", "color", "coverage", "geometry", "inverse_depth_scale", "color_decode_scale"},
             f"manifest.views[{expected_index}]",
         )
         camera_index = _integer(
@@ -1196,6 +1198,9 @@ def load_dataset(
                 "Dataset views contain duplicate or reserved artifact paths",
             )
         view_paths.update(paths)
+        color_decode_scale = _number(value, "color_decode_scale", f"manifest.views[{expected_index}]")
+        if color_decode_scale < 1.0 or color_decode_scale > np.finfo(np.float32).max:
+            _fail("dataset_invalid", "HDR color decode scale exceeds float32 range")
         inverse_depth_scale = _number(
             value,
             "inverse_depth_scale",
@@ -1214,6 +1219,7 @@ def load_dataset(
                     len(view_values),
                     policy=view_split_policy,
                 ),
+                color_decode_scale=color_decode_scale,
             )
         )
     view_tuple = tuple(views)

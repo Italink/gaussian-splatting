@@ -140,6 +140,37 @@ def _triangle_distance_squared_torch(
     return best
 
 
+def _closest_point_triangles_numpy(points: np.ndarray, triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+    ab, ac = b - a, c - a
+    offset = points - a
+    normal = np.cross(ab, ac)
+    denominator = np.einsum("ij,ij->i", normal, normal)
+    v = np.einsum("ij,ij->i", np.cross(offset, ac), normal) / denominator
+    w = np.einsum("ij,ij->i", np.cross(ab, offset), normal) / denominator
+    barycentric = np.column_stack((1.0 - v - w, v, w))
+    closest = a + v[:, None] * ab + w[:, None] * ac
+    residual = points - closest
+    squared = np.einsum("ij,ij->i", residual, residual)
+    squared[(v < 0.0) | (w < 0.0) | (v + w > 1.0)] = np.inf
+    for first, second in ((0, 1), (1, 2), (2, 0)):
+        start = triangles[:, first]
+        delta = triangles[:, second] - start
+        parameter = np.clip(np.einsum("ij,ij->i", points - start, delta)
+                            / np.einsum("ij,ij->i", delta, delta), 0.0, 1.0)
+        edge_closest = start + parameter[:, None] * delta
+        residual = points - edge_closest
+        edge_squared = np.einsum("ij,ij->i", residual, residual)
+        better = edge_squared < squared
+        closest[better] = edge_closest[better]
+        barycentric[better] = 0.0
+        barycentric[better, first] = 1.0 - parameter[better]
+        barycentric[better, second] = parameter[better]
+        squared[better] = edge_squared[better]
+    return closest, barycentric, squared
+
+
+
 class SurfaceQuery:
     def __init__(self, mesh: SurfaceMesh, leaf_size: int = 8):
         if leaf_size < 1:
@@ -154,6 +185,13 @@ class SurfaceQuery:
         self._nodes: list[_BvhNode] = []
         self._root = self._build(tuple(range(len(self.mesh.triangles))))
         self._torch_triangle_vertices: dict[str, Any] = {}
+        self._torch_bvh: dict[str, Any] = {}
+        self._batch_bounds_min = np.asarray([node.bounds_min for node in self._nodes])
+        self._batch_bounds_max = np.asarray([node.bounds_max for node in self._nodes])
+        self._batch_children = np.asarray([[node.left, node.right] for node in self._nodes], dtype=np.int64)
+        self._batch_leaves = np.full((len(self._nodes), leaf_size), -1, dtype=np.int64)
+        for index, node in enumerate(self._nodes):
+            self._batch_leaves[index, :len(node.triangle_indices)] = node.triangle_indices
 
     def _validate_mesh(self) -> None:
         vertices = np.asarray(self.mesh.vertices)
@@ -319,6 +357,126 @@ class SurfaceQuery:
                 "Surface query batch must have shape [N,3] with finite values"
             )
         return tuple(self.nearest(point) for point in values)
+
+    def nearest_arrays(self, points: np.ndarray, *, initial_triangles: np.ndarray | None = None,
+                       chunk_size: int = 2048) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        values = np.asarray(points, dtype=np.float64)
+        if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+            raise ValueError("Surface query batch must have shape [N,3] with finite values")
+        if chunk_size < 1:
+            raise ValueError("Surface query chunk size must be positive")
+        seeds = (None if initial_triangles is None
+                 else np.asarray(initial_triangles, dtype=np.int64))
+        if seeds is not None and (seeds.shape != (len(values),) or (seeds < 0).any() or (seeds >= len(self.mesh.triangles)).any()):
+            raise ValueError("Surface query seed triangles are invalid")
+        closest_batches, normal_batches, index_batches = [], [], []
+        for start in range(0, len(values), chunk_size):
+            batch = values[start:start + chunk_size]
+            if seeds is None:
+                seed_nodes = np.full(len(batch), self._root, dtype=np.int64)
+                active = np.flatnonzero(self._batch_children[seed_nodes, 0] >= 0)
+                while len(active):
+                    children = self._batch_children[seed_nodes[active]]
+                    bounds_min = self._batch_bounds_min[children]
+                    bounds_max = self._batch_bounds_max[children]
+                    delta = np.maximum(np.maximum(bounds_min - batch[active, None],
+                                                   batch[active, None] - bounds_max), 0.0)
+                    squared = np.einsum("ijk,ijk->ij", delta, delta)
+                    seed_nodes[active] = children[np.arange(len(active)), squared.argmin(axis=1)]
+                    active = active[self._batch_children[seed_nodes[active], 0] >= 0]
+                candidates = self._batch_leaves[seed_nodes]
+                point_rows = np.repeat(batch, candidates.shape[1], axis=0)
+                _, _, distances = _closest_point_triangles_numpy(point_rows, self._triangle_vertices[candidates.reshape(-1)])
+                distances = distances.reshape(candidates.shape)
+                distances[candidates < 0] = np.inf
+                best_index = candidates[np.arange(len(batch)), distances.argmin(axis=1)]
+            else:
+                best_index = seeds[start:start + chunk_size].copy()
+            _, _, best_squared = _closest_point_triangles_numpy(batch, self._triangle_vertices[best_index])
+            point_indices = np.arange(len(batch), dtype=np.int64)
+            node_indices = np.full(len(batch), self._root, dtype=np.int64)
+            while len(point_indices):
+                delta = np.maximum(np.maximum(self._batch_bounds_min[node_indices] - batch[point_indices],
+                                               batch[point_indices] - self._batch_bounds_max[node_indices]), 0.0)
+                lower = np.einsum("ij,ij->i", delta, delta)
+                tolerance = 1.0e-15 * np.maximum(1.0, best_squared[point_indices])
+                keep = lower <= best_squared[point_indices] + tolerance
+                point_indices, node_indices = point_indices[keep], node_indices[keep]
+                leaf = self._batch_children[node_indices, 0] < 0
+                leaf_points, leaf_nodes = point_indices[leaf], node_indices[leaf]
+                for offset in range(0, len(leaf_points), 32768):
+                    triangles = self._batch_leaves[leaf_nodes[offset:offset + 32768]]
+                    slots = triangles >= 0
+                    candidate_points = np.broadcast_to(leaf_points[offset:offset + 32768, None], triangles.shape)[slots]
+                    candidate_triangles = triangles[slots]
+                    _, _, squared = _closest_point_triangles_numpy(batch[candidate_points], self._triangle_vertices[candidate_triangles])
+                    previous = best_squared.copy()
+                    np.minimum.at(best_squared, candidate_points, squared)
+                    changed = best_squared < previous - 1.0e-15 * np.maximum(1.0, previous)
+                    best_index[changed] = len(self.mesh.triangles)
+                    tolerance = 1.0e-15 * np.maximum(1.0, best_squared[candidate_points])
+                    tied = np.abs(squared - best_squared[candidate_points]) <= tolerance
+                    np.minimum.at(best_index, candidate_points[tied], candidate_triangles[tied])
+                branch_points, branch_nodes = point_indices[~leaf], node_indices[~leaf]
+                point_indices = np.repeat(branch_points, 2)
+                node_indices = self._batch_children[branch_nodes].reshape(-1)
+            closest, barycentric, _ = _closest_point_triangles_numpy(batch, self._triangle_vertices[best_index])
+            normals = (self.mesh.normals[self.mesh.triangles[best_index]] * barycentric[:, :, None]).sum(axis=1)
+            lengths = np.linalg.norm(normals, axis=1)
+            fallback = lengths <= 1.0e-15
+            triangles = self._triangle_vertices[best_index[fallback]]
+            normals[fallback] = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+            normals /= np.linalg.norm(normals, axis=1)[:, None]
+            closest_batches.append(closest)
+            normal_batches.append(normals)
+            index_batches.append(best_index)
+        if not closest_batches:
+            return np.empty((0, 3)), np.empty((0, 3)), np.empty(0, dtype=np.int64)
+        return np.concatenate(closest_batches), np.concatenate(normal_batches), np.concatenate(index_batches)
+
+    def nearest_tensors(self, points: Any, torch: Any, *, initial_triangles: Any = None,
+                        chunk_size: int = 32768) -> tuple[Any, Any, Any]:
+        if (points.ndim != 2 or points.shape[1] != 3 or points.dtype not in (torch.float32, torch.float64)
+                or not torch.isfinite(points).all().item()):
+            raise ValueError("Surface query batch must have shape [N,3] with finite values")
+        if chunk_size < 1:
+            raise ValueError("Surface query chunk size must be positive")
+        if initial_triangles is not None and (
+            initial_triangles.shape != (len(points),) or initial_triangles.dtype != torch.int64
+            or initial_triangles.device != points.device
+            or (initial_triangles < 0).any().item()
+            or (initial_triangles >= len(self.mesh.triangles)).any().item()
+        ):
+            raise ValueError("Surface query seed triangles are invalid")
+        key = str(points.device)
+        cache = self._torch_bvh.get(key)
+        if cache is None:
+            cache = tuple(torch.as_tensor(value, device=points.device, dtype=dtype) for value, dtype in (
+                (self._batch_bounds_min, torch.float64), (self._batch_bounds_max, torch.float64),
+                (self._batch_children, torch.int64), (self._batch_leaves, torch.int64),
+                (self._triangle_vertices, torch.float64),
+                (self.mesh.normals[self.mesh.triangles], torch.float64),
+            ))
+            self._torch_bvh[key] = cache
+        bounds_min, bounds_max, children, leaves, vertices, vertex_normals = cache
+        if points.device.type == "cuda":
+            from diff_gaussian_rasterization import _C
+            if hasattr(_C, "query_surface"):
+                seeds = (initial_triangles.contiguous() if initial_triangles is not None
+                         else torch.empty(0, device=points.device, dtype=torch.int64))
+                return _C.query_surface(points.detach().contiguous(), vertices, vertex_normals,
+                                        bounds_min, bounds_max, children, leaves, seeds, self._root)
+        seed_values = (initial_triangles.detach().cpu().numpy()
+                       if initial_triangles is not None else None)
+        closest, normals, indices = self.nearest_arrays(
+            points.detach().cpu().numpy(), initial_triangles=seed_values,
+            chunk_size=min(chunk_size, 2048),
+        )
+        return (
+            torch.as_tensor(closest, device=points.device, dtype=points.dtype),
+            torch.as_tensor(normals, device=points.device, dtype=points.dtype),
+            torch.as_tensor(indices, device=points.device, dtype=torch.int64),
+        )
 
     def nearest_batch_accelerated(
         self,

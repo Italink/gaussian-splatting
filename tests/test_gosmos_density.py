@@ -57,8 +57,9 @@ def _candidate_pool(order=(0, 1, 2), colors=None, priorities=None):
     )
     normals = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float64)
     color_values = np.array(
-        colors or [[0, 0, 0], [128, 64, 32], [255, 255, 255]], dtype=np.uint8
+        colors or [[0, 0, 0], [128, 64, 32], [255, 255, 255]], dtype=np.float32
     )
+    color_values /= 255.0
     material = np.array([0, 0, 0], dtype=np.int64)
     priority_values = np.array(priorities or [0.1, 0.5, 0.9], dtype=np.float64)
     indices = np.array(order, dtype=np.int64)
@@ -586,6 +587,65 @@ class DensityPolicyTests(unittest.TestCase):
 
         self.assertEqual(3, plan.active_after)
         self.assertEqual((), plan.mutations)
+
+    def test_compact_safety_prunes_persistent_hard_shell_in_every_phase(self):
+        victim = self.snapshot.gaussians[0].metadata.stable_id
+        aggregated = self.policy.aggregate_evidence(self.snapshot, _window(
+            self.policy, self.snapshot, {victim: {"hard_shell": False, "hard_cycles": 2}}
+        ))
+        for phase in (DensityPhase(GEOMETRY_BOOTSTRAP, False, False), _joint(),
+                      DensityPhase(SURFACE_REFINEMENT, False, True)):
+            with self.subTest(phase=phase.name):
+                plan = self.policy.plan_compact_growth(
+                    tuple(item.metadata for item in self.snapshot.gaussians),
+                    aggregated, (), phase, BudgetEnvelope(3, 3), cycle=self.snapshot.cycle,
+                )
+                self.assertEqual(2, plan.active_after)
+                self.assertEqual(1, plan.diagnostics.mandatory_mutations)
+                self.assertEqual((PRUNE, victim), (plan.mutations[0].kind, plan.mutations[0].parent_id))
+
+    def test_compact_growth_does_not_clone_unsafe_parent_during_grace(self):
+        metadata = tuple(replace(item.metadata, grace_until_cycle=100) for item in self.snapshot.gaussians)
+        aggregated = self.policy.aggregate_evidence(self.snapshot, _window(
+            self.policy, self.snapshot, {
+                item.stable_id: {"hard_shell": False, "hard_cycles": 2, CHANNEL_PRESSURE: 1.0}
+                for item in metadata
+            }
+        ))
+        plan = self.policy.plan_compact_growth(metadata, aggregated, (), _joint(),
+                                               BudgetEnvelope(4, 4), cycle=self.snapshot.cycle)
+        self.assertEqual((), plan.mutations)
+
+    def test_compact_saturated_refinement_reseeds_donor_before_allocation(self):
+        victim = self.snapshot.gaussians[0].metadata.stable_id
+        demand = SurfaceDemand(_source("uncovered-detail", (0.005, 0., 0.)), 3,
+                               _channels(**{CHANNEL_RGB: 1.0}))
+        aggregated = self.policy.aggregate_evidence(self.snapshot, _window(
+            self.policy, self.snapshot, {victim: {"hard_shell": False, "hard_cycles": 2}}, (demand,)
+        ))
+        plan = self.policy.plan_compact_growth(
+            tuple(item.metadata for item in self.snapshot.gaussians), aggregated, (demand,),
+            DensityPhase(SURFACE_REFINEMENT, False, True), BudgetEnvelope(3, 3),
+            cycle=self.snapshot.cycle,
+        )
+        self.assertEqual(3, plan.active_after)
+        self.assertEqual(3, plan.peak_during_apply)
+        self.assertEqual(1, plan.diagnostics.mandatory_mutations)
+        self.assertEqual(RESEED, plan.mutations[0].kind)
+        self.assertEqual(victim, plan.mutations[0].parent_id)
+        self.assertEqual(demand.source.source_id, plan.mutations[0].outputs[0].state.metadata.anchor.source_id)
+
+    def test_compact_fingerprint_includes_safety_and_grace(self):
+        metadata = tuple(item.metadata for item in self.snapshot.gaussians)
+        aggregated = self.policy.aggregate_evidence(self.snapshot, _window(self.policy, self.snapshot))
+        def plan(rows, evidence):
+            return self.policy.plan_compact_growth(rows, evidence, (), _joint(),
+                                                   BudgetEnvelope(3, 3), cycle=self.snapshot.cycle)
+        original = plan(metadata, aggregated)
+        changed_evidence = (replace(aggregated[0], hard_shell_eligible=False),) + aggregated[1:]
+        changed_metadata = (replace(metadata[0], grace_until_cycle=100),) + metadata[1:]
+        self.assertNotEqual(original.input_fingerprint, plan(metadata, changed_evidence).input_fingerprint)
+        self.assertNotEqual(original.input_fingerprint, plan(changed_metadata, aggregated).input_fingerprint)
 
     def test_black_and_weak_texture_are_not_pruned_by_rgb_or_opacity(self):
         overrides = {

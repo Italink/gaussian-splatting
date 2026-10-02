@@ -10,6 +10,7 @@ try:
     from plyfile import PlyData, PlyElement
 
     from gaussian_renderer import render
+    from gosmos_trainer.training import _free_space_evidence
     from scene.gaussian_model import GaussianModel
 except (ImportError, OSError):
     torch = None
@@ -119,6 +120,42 @@ class RasterCompatibilityTests(unittest.TestCase):
             set(output["attribution"]),
         )
         self.assertGreater(output["radii"][0].item(), 0)
+
+        with torch.no_grad():
+            model._features_dc.fill_((4.0 - 0.5) / 0.28209479177387814)
+            model._opacity.fill_(np.log(0.9 / 0.1))
+        for geometry_moments in (False, True):
+            with self.subTest(geometry_moments=geometry_moments):
+                model._features_dc.grad = None
+                hdr = render(camera, model, pipeline, torch.zeros(3, device="cuda"),
+                             geometry_moments=geometry_moments)["render"]
+                self.assertAlmostEqual(float(hdr[0, 16, 16]), 3.6, places=4)
+                hdr[0, 16, 16].backward()
+                self.assertGreater(float(model._features_dc.grad[0, 0, 0]), 0.0)
+
+        for covered in (False, True):
+            with self.subTest(covered=covered):
+                rendered = render(camera, model, pipeline, torch.zeros(3, device="cuda"), geometry_moments=True)
+                target = SimpleNamespace(coverage=torch.full((1, 33, 33), float(covered), device="cuda"))
+                evidence = _free_space_evidence(model, rendered, target, torch)
+                if covered:
+                    torch.testing.assert_close(evidence, torch.zeros_like(evidence))
+                else:
+                    self.assertGreater(float(evidence[0]), 0.05)
+                rendered["render"].sum().backward()
+
+        for name in ("_xyz", "_features_dc", "_features_rest", "_opacity", "_scaling", "_rotation"):
+            original = getattr(model, name)
+            setattr(model, name, torch.nn.Parameter(original.detach().repeat(2, *([1] * (original.ndim - 1)))))
+        with torch.no_grad():
+            model._xyz[:, 0] = torch.tensor([-0.5, 0.5], device="cuda")
+            model._scaling.fill_(np.log(0.01))
+        rendered = render(camera, model, pipeline, torch.zeros(3, device="cuda"), geometry_moments=True)
+        coverage = torch.ones((1, 33, 33), device="cuda")
+        coverage[:, :, :16] = 0.0
+        evidence = _free_space_evidence(model, rendered, SimpleNamespace(coverage=coverage), torch)
+        self.assertGreater(float(evidence[0]), 0.05)
+        self.assertEqual(0.0, float(evidence[1]))
 
 
 if __name__ == "__main__":

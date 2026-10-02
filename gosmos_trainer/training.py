@@ -63,7 +63,7 @@ from .supervision import (
 )
 
 TRAINER_RESULT_SCHEMA = "gosmos-trainer-result/v1"
-TRAINING_CHECKPOINT_PAYLOAD = "gosmos-training-checkpoint-payload/v1"
+TRAINING_CHECKPOINT_PAYLOAD = "gosmos-training-checkpoint-payload/v2"
 
 
 def _advance_sh_degree(model: Any, completed_update: int) -> bool:
@@ -160,7 +160,7 @@ def _reference_color_tensor(
 ) -> Any:
     current = (
         model.get_features_dc[:, 0, :].detach() * _SH_C0 + 0.5
-    ).clamp(0.0, 1.0)
+    ).clamp_min(0.0)
     current_cpu = current.cpu().numpy()
     values = np.empty((len(metadata), 3), dtype=np.float32)
     for index, item in enumerate(metadata):
@@ -181,14 +181,14 @@ def _reference_color_map_from_tensor(
 
 
 def _appearance_regularization(
-    model: Any, reference_colors: Any, torch: Any
+    model: Any, reference_colors: Any, torch: Any, color_ceiling: float
 ) -> tuple[Any, Any, Any]:
     dc_color = model.get_features_dc[:, 0, :] * _SH_C0 + 0.5
     reference = torch.nn.functional.smooth_l1_loss(
         dc_color, reference_colors, beta=0.05
     )
     gamut = (
-        torch.relu(-dc_color).square() + torch.relu(dc_color - 1.0).square()
+        torch.relu(-dc_color).square() + torch.relu(dc_color - color_ceiling).square()
     ).mean()
     total = (
         _APPEARANCE_REFERENCE_WEIGHT * reference
@@ -270,7 +270,7 @@ def _appearance_initialized_pool(
         accumulated_weight[candidate_indices] += weights
 
     observed = accumulated_weight > 0.0
-    colors = source_pool.colors.astype(np.float64) / 255.0
+    colors = source_pool.colors.astype(np.float64)
     colors[observed] = (
         accumulated_color[observed] / accumulated_weight[observed, None]
     )
@@ -284,12 +284,12 @@ def _appearance_initialized_pool(
                 weights=accumulated_weight[references],
             )
 
-    quantized = np.clip(np.rint(colors * 255.0), 0.0, 255.0).astype(np.uint8)
-    quantized.setflags(write=False)
+    linear_colors = colors.astype(np.float32)
+    linear_colors.setflags(write=False)
     initialized = CandidatePool(
         positions=source_pool.positions,
         normals=source_pool.normals,
-        colors=quantized,
+        colors=linear_colors,
         material_indices=source_pool.material_indices,
         priorities=source_pool.priorities,
     )
@@ -475,14 +475,7 @@ def _texture_detail_augmented_pool(
     detail_normals = np.asarray(
         [item[0].reference_normal for item in ordered_details], dtype=np.float64
     )
-    detail_colors = np.clip(
-        np.rint(
-            np.asarray([item[1] for item in ordered_details], dtype=np.float64)
-            * 255.0
-        ),
-        0.0,
-        255.0,
-    ).astype(np.uint8)
+    detail_colors = np.asarray([item[1] for item in ordered_details], dtype=np.float32)
     detail_materials = np.asarray(
         [item[0].material_index for item in ordered_details], dtype=np.int32
     )
@@ -723,7 +716,7 @@ class _TrainingTargetCache:
                     view = dataset.load_packed_view(index)
                     self._view_metadata[index] = (view.record, view.camera)
                     self._packed_targets[index] = self._pack_view(view, torch)
-                self.strategy = "cpu_packed_mixed_precision"
+                self.strategy = "cpu_packed"
                 self.retained_source_view_count = 0
                 return
         first_index = camera_indices[0]
@@ -803,13 +796,13 @@ class _TrainingTargetCache:
             return tensor
 
         geometry = np.asarray(view.geometry, dtype=np.uint16)
-        normal = np.right_shift(geometry[..., :3], 8).astype(np.uint8)
         return SimpleNamespace(
             color=pinned_chw(view.color, torch.uint16),
             coverage=pinned_chw(view.coverage, torch.uint16),
-            normal=pinned_chw(normal, torch.uint8),
+            normal=pinned_chw(geometry[..., :3], torch.uint16),
             inverse_depth=pinned_chw(geometry[..., 3], torch.uint16),
             inverse_depth_scale=float(view.record.inverse_depth_scale),
+            color_decode_scale=float(view.record.color_decode_scale),
         )
 
     @staticmethod
@@ -832,7 +825,7 @@ class _TrainingTargetCache:
                 device=self._device,
                 dtype=self._torch.float32,
                 non_blocking=True,
-            ).mul_(unit)
+            ).mul_(unit * packed.color_decode_scale)
             coverage = packed.coverage.to(
                 device=self._device,
                 dtype=self._torch.float32,
@@ -843,7 +836,7 @@ class _TrainingTargetCache:
                 dtype=self._torch.float32,
                 non_blocking=True,
             )
-            normal.mul_(2.0 / 255.0).sub_(1.0)
+            normal.mul_(2.0 / 65535.0).sub_(1.0)
             normal.mul_((coverage > 0.0).to(normal.dtype))
             inverse_depth = packed.inverse_depth.to(
                 device=self._device,
@@ -872,7 +865,7 @@ class _TrainingTargetCache:
                 .permute(1, 2, 0)
                 .numpy()
                 .astype(np.float32)
-                * (2.0 / 255.0)
+                * (2.0 / 65535.0)
                 - 1.0
             )
             normal[coverage == 0.0] = 0.0
@@ -881,7 +874,7 @@ class _TrainingTargetCache:
                 camera=camera,
                 premultiplied_color=(
                     packed.color.permute(1, 2, 0).numpy().astype(np.float32)
-                    * unit
+                    * (unit * packed.color_decode_scale)
                 ),
                 coverage=coverage,
                 premultiplied_inverse_depth=(
@@ -911,16 +904,19 @@ class _TrainingTargetCache:
 
 
 class _SurfaceBatchCache:
-    def __init__(self, torch: Any):
+    def __init__(self, torch: Any, surface_query: Any):
         self._torch = torch
+        self._surface_query = surface_query
         self._closest_points = None
         self._reference_normals = None
         self._valid = None
+        self._triangle_indices = None
 
     def invalidate(self) -> None:
         self._closest_points = None
         self._reference_normals = None
         self._valid = None
+        self._triangle_indices = None
 
     def _rebuild(
         self, model: Any, metadata: tuple[GaussianMetadata, ...]
@@ -931,13 +927,21 @@ class _SurfaceBatchCache:
             )
         device = model.get_xyz.device
         dtype = model.get_xyz.dtype
-        self._closest_points = self._torch.tensor(
-            [item.anchor.position for item in metadata],
+        if device.type == "cuda":
+            closest, normals, self._triangle_indices = self._surface_query.nearest_tensors(
+                model.get_xyz.detach(), self._torch, initial_triangles=self._triangle_indices
+            )
+        else:
+            closest, normals, self._triangle_indices = self._surface_query.nearest_arrays(
+                model.get_xyz.detach().cpu().numpy(), initial_triangles=self._triangle_indices
+            )
+        self._closest_points = self._torch.as_tensor(
+            closest,
             device=device,
             dtype=dtype,
         )
-        self._reference_normals = self._torch.tensor(
-            [item.anchor.normal for item in metadata],
+        self._reference_normals = self._torch.as_tensor(
+            normals,
             device=device,
             dtype=dtype,
         )
@@ -948,12 +952,7 @@ class _SurfaceBatchCache:
     def get(
         self, model: Any, metadata: tuple[GaussianMetadata, ...]
     ) -> SurfaceBatch:
-        if self._closest_points is None:
-            self._rebuild(model, metadata)
-        elif len(metadata) != int(model.get_xyz.shape[0]):
-            raise TrainingError(
-                "density_state_invalid", "Gaussian metadata row count changed"
-            )
+        self._rebuild(model, metadata)
         return SurfaceBatch(
             centers=model.get_xyz,
             scales=model.get_scaling,
@@ -975,12 +974,9 @@ def _density_cycle_update_indices(
     epoch_start = None
     for update in range(total_updates):
         phase = profile.phase_for_update(update, total_updates)
-        if not phase.allows_net_densification:
-            epoch_start = None
-            continue
-        if epoch_start is None:
+        if epoch_start is None or profile.phase_for_update(epoch_start, total_updates).name != phase.name:
             epoch_start = update
-        if update - epoch_start + 1 == train_view_count:
+        if update - epoch_start + 1 == train_view_count and update < total_updates - 1:
             cycle_updates.append(update)
             epoch_start = update + 1
     return tuple(cycle_updates)
@@ -1038,6 +1034,9 @@ def _density_demand_update_indices(
     for cycle_update in cycle_updates:
         start = max(previous_cycle + 1, cycle_update - train_view_count + 1)
         count = cycle_update - start + 1
+        if not profile.phase_for_update(cycle_update, total_updates).allows_budget_neutral_reallocation:
+            previous_cycle = cycle_update
+            continue
         if count <= sample_count:
             result.extend(range(start, cycle_update + 1))
         else:
@@ -1133,6 +1132,38 @@ class _SurfaceDemandAccumulator:
             f"surface-demand/v1:{int(query.triangle_index)}:"
             f"{bins[0]}:{bins[1]}:{bins[2]}"
         )
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"cycle": self._cycle, "history": dict(self._history), "pending": dict(self._pending)}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if (not isinstance(state, dict) or set(state) != {"cycle", "history", "pending"}
+                or type(state["cycle"]) is not int or state["cycle"] < 0
+                or not isinstance(state["history"], dict) or not isinstance(state["pending"], dict)
+                or any(not isinstance(key, str) or not isinstance(value, tuple) or len(value) != 2
+                       or any(type(item) is not int or item < 0 for item in value)
+                       for key, value in state["history"].items())):
+            raise TrainingError("checkpoint_invalid", "Surface Demand history is invalid")
+        for key, pending in state["pending"].items():
+            if (not isinstance(key, str) or not isinstance(pending, dict)
+                    or set(pending) != {"source", "views", "channels", "color_sum", "color_support"}
+                    or not isinstance(pending["source"], CandidateSource)
+                    or not isinstance(pending["views"], set)
+                    or any(type(value) is not int or value < 0 for value in pending["views"])
+                    or not isinstance(pending["channels"], dict)
+                    or not isinstance(pending["color_sum"], np.ndarray)
+                    or pending["color_sum"].dtype.kind not in "fiu"
+                    or pending["color_sum"].shape != (3,) or not np.isfinite(pending["color_sum"]).all()
+                    or type(pending["color_support"]) is not int or pending["color_support"] < 0):
+                raise TrainingError("checkpoint_invalid", "Pending Surface Demand is invalid")
+            for channel, sample in pending["channels"].items():
+                if (channel not in self._CHANNEL_ORDER or not isinstance(sample, tuple) or len(sample) != 2
+                        or not isinstance(sample[0], (int, float)) or not math.isfinite(sample[0])
+                        or type(sample[1]) is not int or sample[1] < 0):
+                    raise TrainingError("checkpoint_invalid", "Pending Surface Demand channel is invalid")
+        self._cycle = state["cycle"]
+        self._history = dict(state["history"])
+        self._pending = dict(state["pending"])
 
     def _top_indices(
         self,
@@ -1352,7 +1383,7 @@ class _SurfaceDemandAccumulator:
                 normal=tuple(float(value) for value in query.reference_normal),
                 tangent=None,
                 base_color=tuple(
-                    float(value) for value in np.clip(conditional_color, 0.0, 1.0)
+                    float(value) for value in np.maximum(conditional_color, 0.0)
                 ),
                 material_index=int(query.material_index),
                 priority=float(residual_score),
@@ -1411,10 +1442,9 @@ class _SurfaceDemandAccumulator:
                     source,
                     base_color=tuple(
                         float(value)
-                        for value in np.clip(
+                        for value in np.maximum(
                             pending["color_sum"] / pending["color_support"],
                             0.0,
-                            1.0,
                         )
                     ),
                 )
@@ -1464,6 +1494,30 @@ def _attribution(rendered: dict[str, Any]) -> RasterAttribution:
     )
 
 
+def _free_space_evidence(model: Any, rendered: dict[str, Any], target: TargetMoments, torch: Any) -> Any:
+    alpha = rendered["alpha"]
+    background = (target.coverage == 0.0).to(alpha.dtype)
+    gradient = torch.autograd.grad((alpha * background).sum(), model._opacity,
+                                   retain_graph=True, only_inputs=True)[0].detach().reshape(-1)
+    contribution = rendered["attribution"]["contribution"].detach()
+    remaining = (1.0 - model._opacity.detach().sigmoid().reshape(-1)).clamp_min(1.0e-6)
+    return (gradient.clamp_min(0.0) / remaining / contribution.clamp_min(1.0e-12)).clamp(0.0, 1.0)
+
+
+def _validate_final_geometry(model: Any, surface_cache: Any, metadata: Any,
+                             profile: Any, extent: float, torch: Any) -> None:
+    parameters = (model._xyz, model._features_dc, model._features_rest,
+                  model._opacity, model._scaling, model._rotation)
+    if any(not torch.isfinite(value).all().item() for value in parameters):
+        raise TrainingError("nonfinite_parameters", "Final Gaussian parameters contain NaN or Inf")
+    surface = surface_cache.get(model, metadata)
+    distances = (surface.centers.detach() - surface.closest_points).norm(dim=1)
+    violations = (~surface.valid) | (distances > profile.shell_bands(extent).hard_meters)
+    count = int(violations.sum().item())
+    if count:
+        raise TrainingError("hard_shell_violation", f"Final output contains {count} Gaussians outside the hard Surface Shell")
+
+
 class _DensityEvidenceAccumulator:
     _DIAGNOSTIC_TERMS = (
         (CHANNEL_RGB, "rgb_l1"),
@@ -1473,16 +1527,20 @@ class _DensityEvidenceAccumulator:
         (CHANNEL_FREE_SPACE, "free_space"),
     )
 
-    def __init__(self, torch: Any):
+    def __init__(self, torch: Any, *, free_space_threshold: float = 0.05):
         self._torch = torch
+        self._free_space_threshold = free_space_threshold
         self._records: list[dict[str, Any]] = []
+        self._history: dict[str, tuple[int, int]] = {}
+        self._compact = None
 
-    def add(self, result: SupervisionResult, camera_index: int) -> None:
+    def add(self, result: SupervisionResult, camera_index: int, *, free_space: Any = None) -> None:
         if result.evidence is None:
             raise TrainingError(
                 "density_evidence_missing", "Supervision evidence was not collected"
             )
         gaussian = result.evidence.gaussian
+        self._compact = None
         evidence_terms = {
             channel.name for channel in result.evidence.pixel_channels
         }
@@ -1521,6 +1579,8 @@ class _DensityEvidenceAccumulator:
                 "hard_shell_eligible": gaussian.hard_shell_eligible.detach(),
                 "surface_distance": gaussian.surface_distance_meters.detach(),
                 "pressure": gaussian.optimization_pressure(),
+                "free_space": (free_space.detach() if free_space is not None
+                               else self._torch.zeros_like(gaussian.contribution)),
                 "channels": dict(channels),
             }
         )
@@ -1533,6 +1593,7 @@ class _DensityEvidenceAccumulator:
                 "density_evidence_missing", "Density cycle has no evidence"
             )
         count = len(metadata)
+        safety = self.aggregate_compact(metadata)
         for record in self._records:
             if record["visibility"].shape != (count,):
                 raise TrainingError(
@@ -1602,11 +1663,11 @@ class _DensityEvidenceAccumulator:
                     contribution=float(compact[index, 0]),
                     projected_footprint=float(compact[index, 1]),
                     hard_shell_eligible=bool(hard_shell_values[index]),
-                    invalid=False,
-                    redundant=False,
-                    free_space_cycles=0,
-                    hard_shell_cycles=0,
-                    low_utility_cycles=0,
+                    invalid=bool(safety.invalid[index]),
+                    redundant=bool(safety.redundant[index]),
+                    free_space_cycles=int(safety.free_space_cycles[index]),
+                    hard_shell_cycles=int(safety.hard_shell_cycles[index]),
+                    low_utility_cycles=int(safety.low_utility_cycles[index]),
                     channels=(
                         (CHANNEL_RGB, global_samples[CHANNEL_RGB]),
                         (CHANNEL_COVERAGE, global_samples[CHANNEL_COVERAGE]),
@@ -1616,7 +1677,7 @@ class _DensityEvidenceAccumulator:
                             CHANNEL_SHELL,
                             SignalSample(float(compact[index, 2]), view_count),
                         ),
-                        (CHANNEL_FREE_SPACE, global_samples[CHANNEL_FREE_SPACE]),
+                        (CHANNEL_FREE_SPACE, SignalSample(float(safety.free_space[index]), view_count)),
                         (
                             CHANNEL_PRESSURE,
                             SignalSample(float(compact[index, 3]), view_count),
@@ -1627,8 +1688,10 @@ class _DensityEvidenceAccumulator:
         return tuple(result)
 
     def aggregate_compact(
-        self, metadata: tuple[GaussianMetadata, ...]
+        self, metadata: tuple[GaussianMetadata, ...], *, current_hard_shell: Any = None
     ) -> CompactAggregatedEvidence:
+        if self._compact is not None:
+            return self._compact
         if not self._records:
             raise TrainingError(
                 "density_evidence_missing", "Density cycle has no evidence"
@@ -1660,14 +1723,29 @@ class _DensityEvidenceAccumulator:
             self._torch.stack([record["pressure"] for record in self._records])
             * visible_weights
         ).sum(dim=0) / visible_count
+        hard_shell = self._torch.stack([record["hard_shell_eligible"] for record in self._records]).all(dim=0)
+        if current_hard_shell is not None:
+            hard_shell = hard_shell & current_hard_shell
+        hard_shell_values = hard_shell.detach().cpu().numpy()
+        free_space = self._torch.stack([record["free_space"] for record in self._records]).mean(dim=0)
         compact = (
-            self._torch.stack((contribution, footprint, pressure), dim=1)
+            self._torch.stack((contribution, footprint, pressure, free_space), dim=1)
             .detach()
             .cpu()
             .numpy()
             .astype(np.float64, copy=False)
         )
-        return CompactAggregatedEvidence(
+        invalid = ~np.isfinite(compact).all(axis=1)
+        compact = np.nan_to_num(compact, nan=0.0, posinf=0.0, neginf=0.0)
+        history = {}
+        for index, item in enumerate(metadata):
+            previous_shell, previous_free = self._history.get(item.stable_id, (0, 0))
+            history[item.stable_id] = (
+                previous_shell + 1 if not hard_shell_values[index] else 0,
+                previous_free + 1 if compact[index, 3] >= self._free_space_threshold else 0,
+            )
+        self._history = history
+        self._compact = CompactAggregatedEvidence(
             view_count=len(self._records),
             strata=tuple(
                 sorted({record["stratum"] for record in self._records})
@@ -1675,10 +1753,56 @@ class _DensityEvidenceAccumulator:
             contribution=compact[:, 0],
             projected_footprint=compact[:, 1],
             pressure=compact[:, 2],
+            hard_shell_eligible=hard_shell_values,
+            invalid=invalid,
+            redundant=np.zeros(count, dtype=np.bool_),
+            hard_shell_cycles=np.asarray([history[item.stable_id][0] for item in metadata], dtype=np.int64),
+            free_space=compact[:, 3],
+            free_space_cycles=np.asarray([history[item.stable_id][1] for item in metadata], dtype=np.int64),
+            low_utility_cycles=np.zeros(count, dtype=np.int64),
         )
+        return self._compact
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"history": dict(self._history), "records": [
+            {key: value.detach().cpu() if isinstance(value, self._torch.Tensor) else value
+             for key, value in record.items()} for record in self._records
+        ]}
+
+    def load_state_dict(self, state: dict[str, Any], *, device: Any) -> None:
+        if (not isinstance(state, dict) or set(state) != {"history", "records"}
+                or not isinstance(state["history"], dict) or not isinstance(state["records"], list)
+                or any(not isinstance(key, str) or not isinstance(value, tuple) or len(value) != 2
+                       or any(type(item) is not int or item < 0 for item in value)
+                       for key, value in state["history"].items())):
+            raise TrainingError("checkpoint_invalid", "Density safety history is invalid")
+        tensor_fields = {"visibility", "contribution", "projected_footprint", "hard_shell_eligible",
+                         "surface_distance", "pressure", "free_space"}
+        expected_fields = tensor_fields | {"camera_index", "stratum", "channels"}
+        for record in state["records"]:
+            if (not isinstance(record, dict) or set(record) != expected_fields
+                    or type(record["camera_index"]) is not int or record["camera_index"] < 0
+                    or record["stratum"] not in ("global", "silhouette")
+                    or not isinstance(record["channels"], dict)
+                    or set(record["channels"]) != {channel for channel, _ in self._DIAGNOSTIC_TERMS}
+                    or any(not isinstance(value, SignalSample) or not math.isfinite(value.value)
+                           or type(value.support_count) is not int or value.support_count < 0
+                           for value in record["channels"].values())
+                    or any(not isinstance(record[name], self._torch.Tensor) for name in tensor_fields)
+                    or any(record[name].ndim != 1 or record[name].shape != record["visibility"].shape
+                           or not self._torch.isfinite(record[name]).all().item() for name in tensor_fields)
+                    or any(record[name].dtype != self._torch.bool for name in ("visibility", "hard_shell_eligible"))):
+                raise TrainingError("checkpoint_invalid", "Pending Density evidence is invalid")
+        self._history = dict(state["history"])
+        self._records = [
+            {key: value.to(device=device) if isinstance(value, self._torch.Tensor) else value
+             for key, value in record.items()} for record in state["records"]
+        ]
+        self._compact = None
 
     def clear(self) -> None:
         self._records.clear()
+        self._compact = None
 
 
 def _compatibility(
@@ -1711,6 +1835,9 @@ def _save_checkpoint(
     final_loss: float,
     appearance_reference_colors: Any,
     torch: Any,
+    *,
+    evidence_accumulator: Any,
+    demand_accumulator: Any,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1720,6 +1847,8 @@ def _save_checkpoint(
         "update": update,
         "model": model.capture(),
         "metadata": metadata,
+        "density_evidence_state": evidence_accumulator.state_dict(),
+        "surface_demand_state": demand_accumulator.state_dict(),
         "appearance_reference_colors": appearance_reference_colors.detach().cpu(),
         "exposure": model._exposure.detach(),
         "exposure_mapping": dict(model.exposure_mapping),
@@ -1743,6 +1872,9 @@ def _load_checkpoint(
     compatibility: dict[str, Any],
     total_updates: int,
     torch: Any,
+    *,
+    evidence_accumulator: Any,
+    demand_accumulator: Any,
 ) -> tuple[tuple[GaussianMetadata, ...], int, int, float, Any]:
     if not path.is_file():
         raise TrainingError("checkpoint_missing", f"Checkpoint does not exist: {path}")
@@ -1759,6 +1891,8 @@ def _load_checkpoint(
         "update",
         "model",
         "metadata",
+        "density_evidence_state",
+        "surface_demand_state",
         "appearance_reference_colors",
         "exposure",
         "exposure_mapping",
@@ -1843,7 +1977,6 @@ def _load_checkpoint(
         or appearance_reference_colors.shape != (len(metadata), 3)
         or not torch.isfinite(appearance_reference_colors).all().item()
         or (appearance_reference_colors < 0.0).any().item()
-        or (appearance_reference_colors > 1.0).any().item()
     ):
         raise TrainingError(
             "checkpoint_invalid", "Checkpoint appearance reference is invalid"
@@ -1864,6 +1997,8 @@ def _load_checkpoint(
             "checkpoint_invalid", f"Unable to restore checkpoint state: {error}"
         ) from error
     appearance_reference_colors = appearance_reference_colors.cuda()
+    evidence_accumulator.load_state_dict(payload["density_evidence_state"], device=model.get_xyz.device)
+    demand_accumulator.load_state_dict(payload["surface_demand_state"])
     return (
         metadata,
         update,
@@ -2053,6 +2188,10 @@ def execute_training(
     model = GaussianModel(BASECOLOR_SH_DEGREE, optimizer_type="default")
     resume = document["resume"]["checkpoint"]
     reference_colors_by_source: dict[str, tuple[float, ...]] = {}
+    evidence_accumulator = _DensityEvidenceAccumulator(
+        torch, free_space_threshold=density.free_space_contribution_threshold
+    )
+    demand_accumulator = _SurfaceDemandAccumulator(torch)
     if resume is None:
         if seed_set is None or seed_set.candidates is not None:
             source_pool = (
@@ -2144,7 +2283,8 @@ def execute_training(
             final_loss,
             appearance_reference_colors,
         ) = _load_checkpoint(
-            Path(resume), model, cameras, arguments, compatibility, total_updates, torch
+            Path(resume), model, cameras, arguments, compatibility, total_updates, torch,
+            evidence_accumulator=evidence_accumulator, demand_accumulator=demand_accumulator,
         )
         reference_colors_by_source = _reference_color_map_from_tensor(
             metadata, appearance_reference_colors
@@ -2180,9 +2320,7 @@ def execute_training(
 
     pipe = _pipeline_arguments()
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
-    surface_cache = _SurfaceBatchCache(torch)
-    evidence_accumulator = _DensityEvidenceAccumulator(torch)
-    demand_accumulator = _SurfaceDemandAccumulator(torch)
+    surface_cache = _SurfaceBatchCache(torch, dataset.surface_query)
     evidence_updates = set(
         _density_evidence_update_indices(profile, total_updates, len(train_indices))
     )
@@ -2260,16 +2398,19 @@ def execute_training(
             appearance_regularization,
             appearance_reference_penalty,
             appearance_gamut_penalty,
-        ) = _appearance_regularization(model, appearance_reference_colors, torch)
+        ) = _appearance_regularization(model, appearance_reference_colors, torch,
+            max(view.color_decode_scale for view in dataset.views))
         training_loss = result.total_loss + appearance_regularization
         final_loss = float(training_loss.detach().item())
         if not math.isfinite(final_loss):
             raise TrainingError(
                 "nonfinite_loss", f"Loss became non-finite at update {update + 1}"
             )
+        free_space_evidence = (_free_space_evidence(model, rendered, training_target, torch)
+                               if collect_evidence else None)
         training_loss.backward()
         if collect_evidence:
-            evidence_accumulator.add(result, camera_index)
+            evidence_accumulator.add(result, camera_index, free_space=free_space_evidence)
         if update in demand_updates:
             demand_accumulator.add(
                 training_target,
@@ -2302,8 +2443,13 @@ def execute_training(
                     demand.source.base_color
                 )
             density_started = time.perf_counter()
+            current_surface = surface_cache.get(model, metadata)
+            current_hard_shell = current_surface.valid & (
+                (current_surface.centers.detach() - current_surface.closest_points).norm(dim=1)
+                <= result.shell_bands.hard_meters
+            )
             aggregated_evidence = (
-                evidence_accumulator.aggregate_compact(metadata)
+                evidence_accumulator.aggregate_compact(metadata, current_hard_shell=current_hard_shell)
                 if density.policy_id == DENSITY_POLICY
                 else evidence_accumulator.aggregate(metadata)
             )
@@ -2326,7 +2472,7 @@ def execute_training(
                 )
                 plan_finished = time.perf_counter()
                 metadata = apply_compact_plan_to_gaussian_model(
-                    model, metadata, plan
+                    model, metadata, plan, surface_query=dataset.surface_query
                 )
                 snapshot_seconds = 0.0
                 window_seconds = 0.0
@@ -2366,7 +2512,7 @@ def execute_training(
             ):
                 torch.cuda.empty_cache()
             apply_finished = time.perf_counter()
-            if plan.active_after != plan.active_before:
+            if plan.active_after != plan.active_before or plan.diagnostics.ordinary_mutations or plan.diagnostics.mandatory_mutations:
                 surface_cache.invalidate()
                 validate_surface = True
             peak_gaussians = max(peak_gaussians, plan.peak_during_apply, len(metadata))
@@ -2442,6 +2588,7 @@ def execute_training(
                 },
             )
 
+    _validate_final_geometry(model, surface_cache, metadata, profile, extent, torch)
     _save_checkpoint(
         checkpoint_path,
         model,
@@ -2452,6 +2599,8 @@ def execute_training(
         final_loss,
         appearance_reference_colors,
         torch,
+        evidence_accumulator=evidence_accumulator,
+        demand_accumulator=demand_accumulator,
     )
     _write_ply(model, ply_path)
     gaussian_count = validate_standard_ply(ply_path, target_budget, peak_budget)

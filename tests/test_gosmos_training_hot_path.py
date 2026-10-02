@@ -11,6 +11,7 @@ try:
     import gosmos_trainer.training as training_module
     from gosmos_trainer.contract import SUPERVISION_PROFILE
     from gosmos_trainer.supervision import load_supervision_profile
+    from gosmos_trainer.surface import SurfaceMesh, SurfaceQuery
     from gosmos_trainer.training import (
         _DensityEvidenceAccumulator,
         _SurfaceBatchCache,
@@ -58,7 +59,7 @@ class _PackedDataset:
         geometry[..., :2] = 32768
         geometry[..., 3] = 65535
         return SimpleNamespace(
-            record=SimpleNamespace(inverse_depth_scale=0.5),
+            record=SimpleNamespace(inverse_depth_scale=0.5, color_decode_scale=1.0),
             camera=SimpleNamespace(index=camera_index),
             color=color,
             coverage=coverage,
@@ -108,6 +109,24 @@ def _evidence_result(visibility, contribution, footprint, pressure, value):
 
 @unittest.skipUnless(torch is not None, "PyTorch required")
 class TrainingHotPathTests(unittest.TestCase):
+    def test_final_export_rejects_off_surface_state(self):
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+        query = SurfaceQuery(SurfaceMesh(vertices, np.tile([0., 0., 1.], (3, 1)),
+                                         np.zeros((3, 4)), np.array([[0, 1, 2]]), np.array([0])))
+        xyz = torch.tensor([[0.2, 0.2, 0.3]])
+        model = SimpleNamespace(
+            _xyz=xyz, get_xyz=xyz, _features_dc=torch.zeros((1, 1, 3)),
+            _features_rest=torch.empty((1, 0, 3)), _opacity=torch.zeros((1, 1)),
+            _scaling=torch.zeros((1, 3)), _rotation=torch.tensor([[1., 0., 0., 0.]]),
+            get_scaling=torch.ones((1, 3)), get_rotation=torch.tensor([[1., 0., 0., 0.]]),
+        )
+        with self.assertRaises(training_module.TrainingError) as raised:
+            training_module._validate_final_geometry(
+                model, _SurfaceBatchCache(torch, query), (_metadata((0.2, 0.2, 0.)),),
+                load_supervision_profile(SUPERVISION_PROFILE), 1., torch,
+            )
+        self.assertEqual("hard_shell_violation", raised.exception.code)
+
     def test_compact_density_timing_starts_planning_after_aggregation(self):
         timings = training_module._density_stage_timings(
             density_started=1.0,
@@ -124,15 +143,17 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual(0.5, timings["apply_seconds"])
         self.assertEqual(0.0, timings["window_seconds"])
 
-    def test_density_evidence_uses_stratified_joint_allocation_subsets(self):
+    def test_density_evidence_covers_safety_in_all_phases(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
         updates = _density_evidence_update_indices(profile, 7000, 96)
-
-        self.assertEqual(43 * 16, len(updates))
+        joint_updates = tuple(update for update in updates if profile.phase_for_update(update, 7000).name == "joint_allocation")
+        self.assertEqual({"geometry_bootstrap", "joint_allocation", "surface_refinement"},
+                         {profile.phase_for_update(update, 7000).name for update in updates})
+        self.assertEqual(43 * 16, len(joint_updates))
         self.assertEqual(
             (1400, 1406, 1412, 1419, 1425, 1431, 1438, 1444,
              1450, 1457, 1463, 1469, 1476, 1482, 1488, 1495),
-            updates[:16],
+            joint_updates[:16],
         )
         self.assertNotIn(1399, updates)
         self.assertNotIn(5528, updates)
@@ -141,7 +162,7 @@ class TrainingHotPathTests(unittest.TestCase):
     def test_density_never_mutates_after_the_final_optimization_step(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
 
-        self.assertEqual((1,), _density_evidence_update_indices(profile, 3, 1))
+        self.assertEqual((0, 1), _density_evidence_update_indices(profile, 3, 1))
 
     def test_surface_demand_queries_use_stratified_cycle_subsets(self):
         profile = load_supervision_profile(SUPERVISION_PROFILE)
@@ -149,7 +170,7 @@ class TrainingHotPathTests(unittest.TestCase):
             profile, 7000, 96, max_views_per_cycle=8
         )
 
-        self.assertEqual(43 * 8, len(updates))
+        self.assertEqual((43 + 14) * 8, len(updates))
         self.assertEqual((1400, 1413, 1427, 1440, 1454, 1467, 1481, 1495), updates[:8])
         self.assertEqual(
             tuple(value + 96 for value in updates[:8]), updates[8:16]
@@ -165,7 +186,7 @@ class TrainingHotPathTests(unittest.TestCase):
         coverage = torch.zeros((1, height, width), dtype=torch.float32)
         coverage[0, 1, 2] = 1.0
         color = torch.zeros((3, height, width), dtype=torch.float32)
-        color[:, 1, 2] = torch.tensor([0.2, 0.4, 0.6])
+        color[:, 1, 2] = torch.tensor([3.2, 0.4, 1.6])
         inverse_depth = torch.zeros((1, height, width), dtype=torch.float32)
         inverse_depth[0, 1, 2] = 0.5
         target = SimpleNamespace(
@@ -218,7 +239,7 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual((0.5, 0.0, 2.0), second[0].source.position)
         self.assertIs(float, type(second[0].source.local_spacing_meters))
         np.testing.assert_allclose(
-            (0.2, 0.4, 0.6), second[0].source.base_color, atol=1.0e-7
+            (3.2, 0.4, 1.6), second[0].source.base_color, atol=1.0e-7
         )
         self.assertEqual(3, second[0].source.material_index)
         self.assertAlmostEqual(0.2, second[0].channel("rgb").value)
@@ -399,13 +420,35 @@ class TrainingHotPathTests(unittest.TestCase):
         reference = torch.full((2, 3), 0.5, dtype=torch.float32)
 
         total, reference_penalty, gamut_penalty = (
-            training_module._appearance_regularization(model, reference, torch)
+            training_module._appearance_regularization(model, reference, torch, 1.0)
         )
         total.backward()
 
         self.assertGreater(float(reference_penalty), 0.0)
         self.assertGreater(float(gamut_penalty), 0.0)
         self.assertIsNotNone(features.grad)
+
+    def test_hdr_reference_has_no_unit_gamut_penalty(self):
+        reference = torch.tensor([[3.0, 0.4, 0.6]], dtype=torch.float32)
+        model = SimpleNamespace(get_features_dc=((reference - 0.5) / training_module._SH_C0).reshape(1, 1, 3))
+        total, drift, gamut = training_module._appearance_regularization(model, reference, torch, 8.0)
+        self.assertAlmostEqual(float(total), 0.0)
+        self.assertAlmostEqual(float(drift), 0.0)
+        self.assertAlmostEqual(float(gamut), 0.0)
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
+    def test_packed_target_cache_preserves_hdr_scale(self):
+        class HdrDataset(_PackedDataset):
+            def load_packed_view(self, camera_index):
+                view = super().load_packed_view(camera_index)
+                view.record.color_decode_scale = 8.0
+                view.color[:] = 32768
+                return view
+
+        cache = _TrainingTargetCache(HdrDataset(), (0,), torch, torch.device("cuda"), gpu_budget_bytes=0)
+        target = cache.get(0)
+        self.assertAlmostEqual(float(target.color[0, 0, 0]), 4.0, places=3)
+        self.assertAlmostEqual(float(cache.source_view(0).premultiplied_color[0, 0, 0]), 4.0, places=3)
 
     def test_target_cache_decodes_each_training_view_once(self):
         dataset = _Dataset()
@@ -443,9 +486,9 @@ class TrainingHotPathTests(unittest.TestCase):
         )
 
         self.assertEqual(2, dataset.load_count)
-        self.assertEqual("cpu_packed_mixed_precision", cache.strategy)
+        self.assertEqual("cpu_packed", cache.strategy)
         self.assertEqual(384, cache.decoded_bytes)
-        self.assertEqual(156, cache.resident_bytes)
+        self.assertEqual(192, cache.resident_bytes)
         self.assertEqual(0, cache.retained_source_view_count)
         target = cache.get(1)
         torch.cuda.synchronize()
@@ -455,36 +498,48 @@ class TrainingHotPathTests(unittest.TestCase):
             torch.allclose(target.inverse_depth, torch.full_like(target.inverse_depth, 0.5))
         )
         expected_normal = torch.tensor(
-            [2.0 * 128.0 / 255.0 - 1.0, 2.0 * 128.0 / 255.0 - 1.0, -1.0],
+            [2.0 * 32768.0 / 65535.0 - 1.0, 2.0 * 32768.0 / 65535.0 - 1.0, -1.0],
             device="cuda",
         ).reshape(3, 1, 1).expand_as(target.normal)
         self.assertTrue(torch.allclose(target.normal, expected_normal, atol=1.0e-6))
         source = cache.source_view(1)
         self.assertTrue(np.allclose(1.0 / 65535.0, source.premultiplied_color))
+        np.testing.assert_allclose(
+            source.premultiplied_normal,
+            target.normal.permute(1, 2, 0).cpu().numpy(),
+            atol=1.0e-7,
+        )
 
-    def test_surface_cache_reuses_static_tensors_until_invalidated(self):
+    def test_surface_cache_queries_current_centers_and_allows_tangential_motion(self):
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
+        query = SurfaceQuery(SurfaceMesh(
+            vertices, np.tile([0., 0., 1.], (4, 1)), np.zeros((4, 4)),
+            np.array([[0, 1, 2], [0, 2, 3]]), np.array([0, 0]),
+        ))
         model = SimpleNamespace(
-            get_xyz=torch.zeros((2, 3), dtype=torch.float32),
+            get_xyz=torch.tensor([[0.3, 0.2, 0.0], [0.2, 0.3, 0.1]], requires_grad=True),
             get_scaling=torch.ones((2, 3), dtype=torch.float32),
             get_rotation=torch.tensor(
                 [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
                 dtype=torch.float32,
             ),
         )
-        metadata = (_metadata((0.0, 0.0, 0.0)), _metadata((1.0, 0.0, 0.0)))
-        cache = _SurfaceBatchCache(torch)
+        metadata = (_metadata((0.2, 0.2, 0.0)), _metadata((0.2, 0.2, 0.0)))
+        cache = _SurfaceBatchCache(torch, query)
 
         first = cache.get(model, metadata)
+        distances = (first.centers - first.closest_points).norm(dim=1)
+        torch.testing.assert_close(distances, torch.tensor([0., 0.1]))
+        distances.square().sum().backward()
+        torch.testing.assert_close(model.get_xyz.grad[:, :2], torch.zeros((2, 2)))
+        with torch.no_grad():
+            model.get_xyz.copy_(torch.tensor([[0.7, 0.8, 0.0], [0.8, 0.7, 0.2]]))
         second = cache.get(model, metadata)
-        self.assertIs(first.closest_points, second.closest_points)
-        self.assertIs(first.reference_normals, second.reference_normals)
-        self.assertIs(first.valid, second.valid)
-
-        updated = (_metadata((2.0, 0.0, 0.0)), _metadata((3.0, 0.0, 0.0)))
+        torch.testing.assert_close(second.closest_points, model.get_xyz.detach() * torch.tensor([1., 1., 0.]))
+        model.get_xyz = torch.tensor([[0.2, 0.8, 0.0], [0.8, 0.2, 0.3]], requires_grad=True)
         cache.invalidate()
-        third = cache.get(model, updated)
-        self.assertIsNot(first.closest_points, third.closest_points)
-        self.assertEqual(2.0, float(third.closest_points[0, 0]))
+        third = cache.get(model, metadata)
+        torch.testing.assert_close(third.closest_points, model.get_xyz.detach() * torch.tensor([1., 1., 0.]))
 
     def test_density_accumulator_compacts_views_before_python_materialization(self):
         accumulator = _DensityEvidenceAccumulator(torch)
@@ -521,6 +576,33 @@ class TrainingHotPathTests(unittest.TestCase):
         self.assertEqual(("global", "silhouette"), vectorized.strata)
         np.testing.assert_allclose((0.3, 0.8), vectorized.pressure, atol=1.0e-7)
         np.testing.assert_allclose((6.0, 10.0), vectorized.projected_footprint, atol=1.0e-7)
+
+    def test_density_safety_persistence_survives_window_clear_and_resume(self):
+        metadata = (_metadata((0., 0., 0.)), _metadata((1., 0., 0.)))
+        accumulator = _DensityEvidenceAccumulator(torch)
+        def observe(target):
+            result = _evidence_result([True, True], [2., 2.], [4., 4.], [0., 0.], 1.)
+            result.evidence.gaussian.hard_shell_eligible = torch.tensor([False, True])
+            target.add(result, 0, free_space=torch.tensor([0.2, 0.]))
+        observe(accumulator)
+        first = accumulator.aggregate_compact(metadata)
+        np.testing.assert_array_equal([1, 0], first.hard_shell_cycles)
+        np.testing.assert_array_equal([1, 0], first.free_space_cycles)
+        accumulator.clear()
+        restored = _DensityEvidenceAccumulator(torch)
+        restored.load_state_dict(accumulator.state_dict(), device="cpu")
+        observe(accumulator)
+        observe(restored)
+        second = accumulator.aggregate_compact(metadata)
+        resumed = restored.aggregate_compact(metadata)
+        np.testing.assert_array_equal([2, 0], resumed.hard_shell_cycles)
+        np.testing.assert_array_equal(second.hard_shell_cycles, resumed.hard_shell_cycles)
+        np.testing.assert_array_equal(second.free_space_cycles, resumed.free_space_cycles)
+        np.testing.assert_allclose([0.2, 0.], resumed.free_space, atol=1.0e-7)
+        restored.clear()
+        recovered = _evidence_result([True, True], [2., 2.], [4., 4.], [0., 0.], 1.)
+        restored.add(recovered, 1)
+        np.testing.assert_array_equal([0, 0], restored.aggregate_compact(metadata).hard_shell_cycles)
 
 
 if __name__ == "__main__":

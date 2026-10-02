@@ -63,6 +63,7 @@ class DensityPolicyDefinition:
     minimum_strata: int
     demand_persistence_cycles: int
     free_space_persistence_cycles: int
+    free_space_contribution_threshold: str
     hard_shell_persistence_cycles: int
     low_utility_persistence_cycles: int
     cooldown_cycles: int
@@ -87,6 +88,7 @@ _DRAFT_DEFINITION = DensityPolicyDefinition(
     minimum_strata=2,
     demand_persistence_cycles=1,
     free_space_persistence_cycles=2,
+    free_space_contribution_threshold="0.05",
     hard_shell_persistence_cycles=2,
     low_utility_persistence_cycles=3,
     cooldown_cycles=2,
@@ -272,6 +274,13 @@ class CompactAggregatedEvidence:
     contribution: np.ndarray
     projected_footprint: np.ndarray
     pressure: np.ndarray
+    hard_shell_eligible: np.ndarray
+    invalid: np.ndarray
+    redundant: np.ndarray
+    hard_shell_cycles: np.ndarray
+    free_space: np.ndarray
+    free_space_cycles: np.ndarray
+    low_utility_cycles: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -573,9 +582,9 @@ def _candidate_trainable(
     )
     if inherited is None:
         color = _finite_vector(source.base_color, 3, "base_color")
-        if (color < 0.0).any() or (color > 1.0).any():
+        if (color < 0.0).any():
             raise DensityContractError(
-                "invalid_input", "base_color must be within [0, 1]"
+                "invalid_input", "base_color must be finite and nonnegative"
             )
         sh_dc = tuple(float((value - 0.5) / 0.28209479177387814) for value in color)
         sh_rest = (0.0,) * (3 * ((max_sh_degree + 1) ** 2 - 1))
@@ -656,7 +665,7 @@ def candidate_sources_from_pool(
             ],
             "normal": [format(float(value), ".17g") for value in pool.normals[index]],
             "color": [
-                format(float(value) / 255.0, ".17g") for value in pool.colors[index]
+                format(float(value), ".17g") for value in pool.colors[index]
             ],
             "material": int(pool.material_indices[index]),
         }
@@ -680,7 +689,7 @@ def candidate_sources_from_pool(
                 position=tuple(float(value) for value in pool.positions[index]),
                 normal=tuple(float(value) for value in pool.normals[index]),
                 tangent=None,
-                base_color=tuple(float(value) / 255.0 for value in pool.colors[index]),
+                base_color=tuple(float(value) for value in pool.colors[index]),
                 material_index=int(pool.material_indices[index]),
                 priority=float(pool.priorities[index]),
                 valid=True,
@@ -924,7 +933,7 @@ def _compact_density_input_fingerprint(
 ) -> str:
     digest = hashlib.sha256()
     for value in (
-        "gosmos-compact-density-input/v2",
+        "gosmos-compact-density-input/v3",
         policy_fingerprint,
         environment_fingerprint,
         str(cycle),
@@ -959,6 +968,9 @@ def _compact_density_input_fingerprint(
                         *item.anchor.position,
                         *item.anchor.normal,
                     ),
+                    struct.pack("<3q", item.born_cycle, item.cooldown_until_cycle, item.grace_until_cycle),
+                    _canonical_json(item.lineage).encode("utf-8"),
+                    b"\0",
                 )
             )
             if metadata_row_cache is not None:
@@ -974,6 +986,13 @@ def _compact_density_input_fingerprint(
         aggregated.contribution,
         aggregated.projected_footprint,
         aggregated.pressure,
+        aggregated.hard_shell_eligible,
+        aggregated.invalid,
+        aggregated.redundant,
+        aggregated.hard_shell_cycles,
+        aggregated.free_space,
+        aggregated.free_space_cycles,
+        aggregated.low_utility_cycles,
     ):
         digest.update(np.ascontiguousarray(values, dtype=np.float64).tobytes())
     for demand in sorted(demands, key=lambda item: item.source.source_id):
@@ -1047,10 +1066,20 @@ def _compact_aggregated_evidence(
                 [item.channel(CHANNEL_PRESSURE).value for item in ordered],
                 dtype=np.float64,
             ),
+            hard_shell_eligible=np.asarray([item.hard_shell_eligible for item in ordered], dtype=np.bool_),
+            invalid=np.asarray([item.invalid for item in ordered], dtype=np.bool_),
+            redundant=np.asarray([item.redundant for item in ordered], dtype=np.bool_),
+            hard_shell_cycles=np.asarray([item.hard_shell_cycles for item in ordered], dtype=np.int64),
+            free_space=np.asarray([item.channel(CHANNEL_FREE_SPACE).value for item in ordered], dtype=np.float64),
+            free_space_cycles=np.asarray([item.free_space_cycles for item in ordered], dtype=np.int64),
+            low_utility_cycles=np.asarray([item.low_utility_cycles for item in ordered], dtype=np.int64),
         )
     if not trusted:
         count = len(metadata)
-        arrays = (result.contribution, result.projected_footprint, result.pressure)
+        arrays = (result.contribution, result.projected_footprint, result.pressure,
+                  result.hard_shell_eligible, result.invalid, result.redundant,
+                  result.hard_shell_cycles, result.free_space, result.free_space_cycles,
+                  result.low_utility_cycles)
         if (
             result.view_count < 1
             or not result.strata
@@ -1058,6 +1087,10 @@ def _compact_aggregated_evidence(
             or any(not np.isfinite(value).all() for value in arrays)
             or (result.projected_footprint < 0.0).any()
             or (result.pressure < 0.0).any()
+            or (result.free_space < 0.0).any()
+            or any(value.dtype != np.bool_ for value in (result.hard_shell_eligible, result.invalid, result.redundant))
+            or any(value.dtype.kind not in "iu" or (value < 0).any() for value in
+                   (result.hard_shell_cycles, result.free_space_cycles, result.low_utility_cycles))
         ):
             raise DensityContractError(
                 "evidence_invalid", "Vectorized compact evidence is invalid"
@@ -1089,6 +1122,10 @@ class SourceAwareDensityPolicy:
     @property
     def fingerprint(self) -> str:
         return self._fingerprint
+
+    @property
+    def free_space_contribution_threshold(self) -> float:
+        return float(self._definition.free_space_contribution_threshold)
 
     def initialize(
         self,
@@ -1296,8 +1333,65 @@ class SourceAwareDensityPolicy:
         )
         valid_demands = [item for item in demands if self._demand_valid(item)]
         valid_demands.sort(key=self._demand_sort_key)
+        in_grace = np.asarray([cycle < item.grace_until_cycle for item in metadata])
+        in_cooldown = np.asarray([cycle < item.cooldown_until_cycle for item in metadata])
+        donor_tiers = np.full(len(metadata), -1, dtype=np.int8)
+        donor_tiers[compact.redundant & (compact.low_utility_cycles >= self._definition.low_utility_persistence_cycles)
+                    & ~in_grace & ~in_cooldown] = 4
+        donor_tiers[(compact.free_space >= self.free_space_contribution_threshold) & (compact.free_space_cycles >= self._definition.free_space_persistence_cycles)
+                    & ~in_grace & ~in_cooldown] = 2
+        donor_tiers[~compact.hard_shell_eligible & (compact.hard_shell_cycles >= self._definition.hard_shell_persistence_cycles)
+                    & ~in_grace] = 1
+        donor_tiers[compact.invalid] = 0
+        donors = np.flatnonzero(donor_tiers >= 0).tolist()
+        donors.sort(key=lambda index: (int(donor_tiers[index]), metadata[index].priority, metadata[index].stable_id))
+        donor_reasons = {0: "invalid_source", 1: "persistent_hard_shell", 2: "persistent_free_space", 4: "redundant_low_utility"}
+        mutations = []
+        removed_ids: set[str] = set()
         fulfilled_sources = {item.anchor.source_id for item in metadata}
-        available_growth = max(0, budget.target - len(metadata))
+        ordinary_mutations = 0
+        mandatory_mutations = 0
+        if evidence_ready and phase.allows_budget_neutral_reallocation:
+            for demand in valid_demands:
+                if demand.source.source_id in fulfilled_sources:
+                    continue
+                donor_index = next((index for index in donors
+                                    if metadata[index].stable_id not in removed_ids
+                                    and (donor_tiers[index] <= 1 or ordinary_mutations < ordinary_cap)), None)
+                if donor_index is None:
+                    break
+                donor = metadata[donor_index]
+                state = self._new_gaussian(demand.source, cycle + 1, RESEED, (donor.stable_id,),
+                                           inherited=None, inherited_priority=donor.priority,
+                                           max_sh_degree=max_sh_degree)
+                mutations.append(CompactSurfaceMutation(RESEED, donor_reasons[int(donor_tiers[donor_index])],
+                                                         donor.stable_id, (CompactMutationOutput(state, None),)))
+                removed_ids.add(donor.stable_id)
+                fulfilled_sources.add(demand.source.source_id)
+                if donor_tiers[donor_index] <= 1:
+                    mandatory_mutations += 1
+                else:
+                    ordinary_mutations += 1
+        for donor_index in donors:
+            donor = metadata[donor_index]
+            mandatory = donor_tiers[donor_index] <= 1
+            if donor.stable_id in removed_ids or (not mandatory and (not evidence_ready or ordinary_mutations >= ordinary_cap)):
+                continue
+            mutations.append(CompactSurfaceMutation(PRUNE, donor_reasons[int(donor_tiers[donor_index])], donor.stable_id, ()))
+            removed_ids.add(donor.stable_id)
+            if mandatory:
+                mandatory_mutations += 1
+            else:
+                ordinary_mutations += 1
+        fulfilled_sources = {item.anchor.source_id for item in metadata if item.stable_id not in removed_ids} | {
+            output.state.metadata.anchor.source_id for mutation in mutations for output in mutation.outputs
+        }
+        available_growth = max(0, budget.target - (len(metadata) - len(removed_ids)
+                                                  + sum(len(mutation.outputs) for mutation in mutations)))
+        excluded_parent_ids = removed_ids | {
+            item.stable_id for index, item in enumerate(metadata)
+            if compact.invalid[index] or not compact.hard_shell_eligible[index] or in_grace[index] or in_cooldown[index]
+        }
         search_radius = float(self._definition.clone_radius_meters)
         spatial_index = (
             _AnchorSpatialIndex(metadata, search_radius)
@@ -1315,8 +1409,6 @@ class SourceAwareDensityPolicy:
             and len(valid_demands) <= ACCELERATED_NEAREST_MAX_DEMANDS
             else None
         )
-        excluded_parent_ids: set[str] = set()
-        mutations = []
         unmet = []
 
         for demand_index, demand in enumerate(valid_demands):
@@ -1325,7 +1417,7 @@ class SourceAwareDensityPolicy:
             if (
                 not evidence_ready
                 or not phase.allows_net_densification
-                or len(mutations) >= ordinary_cap
+                or ordinary_mutations >= ordinary_cap
                 or available_growth <= 0
             ):
                 unmet.append(demand.source.source_id)
@@ -1446,6 +1538,7 @@ class SourceAwareDensityPolicy:
                 )
             )
             available_growth -= 1
+            ordinary_mutations += 1
             fulfilled_sources.add(demand.source.source_id)
 
         if evidence_ready and phase.allows_net_densification and available_growth > 0:
@@ -1461,7 +1554,7 @@ class SourceAwareDensityPolicy:
             )
             refined_sources: set[str] = set()
             for parent_index in gradient_indices:
-                if len(mutations) >= ordinary_cap or available_growth <= 0:
+                if ordinary_mutations >= ordinary_cap or available_growth <= 0:
                     break
                 parent = metadata[parent_index]
                 if (
@@ -1526,9 +1619,14 @@ class SourceAwareDensityPolicy:
                     )
                 )
                 available_growth -= 1
+                ordinary_mutations += 1
                 refined_sources.add(parent.anchor.source_id)
 
-        active_after = len(metadata) + len(mutations)
+        active_after = len(metadata) - len({mutation.parent_id for mutation in mutations
+                                          if mutation.kind in (PRUNE, RESEED, SPLIT)}) + sum(
+                                              len(mutation.outputs) for mutation in mutations)
+        if active_after < 1:
+            raise DensityContractError("empty_density_state", "Safety pruning removed every Gaussian")
         peak = max(len(metadata), active_after)
         if active_after > budget.target or peak > budget.peak:
             raise DensityContractError(
@@ -1540,8 +1638,8 @@ class SourceAwareDensityPolicy:
             reason_counts[mutation.reason] = reason_counts.get(mutation.reason, 0) + 1
         diagnostics = MutationDiagnostics(
             mutation_cap=ordinary_cap,
-            ordinary_mutations=len(mutations),
-            mandatory_mutations=0,
+            ordinary_mutations=ordinary_mutations,
+            mandatory_mutations=mandatory_mutations,
             saturation=bool(unmet),
             unmet_demand_ids=tuple(sorted(set(unmet))),
             reason_counts=tuple(sorted(reason_counts.items())),
@@ -2175,9 +2273,9 @@ def _validate_source(source: CandidateSource) -> None:
     if source.tangent is not None:
         _finite_vector(source.tangent, 3, "source.tangent")
     color = _finite_vector(source.base_color, 3, "source.base_color")
-    if (color < 0.0).any() or (color > 1.0).any():
+    if (color < 0.0).any():
         raise DensityContractError(
-            "invalid_input", "Source color must be within [0, 1]"
+            "invalid_input", "Source color must be finite and nonnegative"
         )
     if (
         isinstance(source.material_index, bool)
@@ -2389,7 +2487,7 @@ def _donor_reason(
     free_sample = evidence.channel(CHANNEL_FREE_SPACE)
     if (
         free_sample.support_count > 0
-        and free_sample.value > 0.0
+        and free_sample.value >= float(definition.free_space_contribution_threshold)
         and evidence.free_space_cycles >= definition.free_space_persistence_cycles
     ):
         return "persistent_free_space", 2, False

@@ -1,5 +1,6 @@
 import binascii
 import io
+import hashlib
 import json
 import shutil
 import struct
@@ -26,6 +27,7 @@ from gosmos_trainer.dataset import (
     ViewRecord,
     _decode_png16,
     _decode_view,
+    _dataset_hash_surface,
     _load_materials,
     derive_view_split,
     load_dataset,
@@ -34,7 +36,7 @@ from gosmos_trainer.events import EventWriter
 from gosmos_trainer.probe import build_capabilities, collect_environment
 
 FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures"
-DATASET_FIXTURE = FIXTURE_ROOT / "gosmos_model_to_gs_v1"
+DATASET_FIXTURE = FIXTURE_ROOT / "gosmos_model_to_gs_v2"
 PNG_FIXTURE = FIXTURE_ROOT / "png_moments_v1"
 
 
@@ -90,6 +92,19 @@ def make_request(dataset_path: Path) -> dict:
 
 
 class DatasetAdapterTests(unittest.TestCase):
+    def test_hdr_color_decode_preserves_highlights_and_free_space(self) -> None:
+        dataset = load_dataset(DATASET_FIXTURE)
+        record = ViewRecord(
+            0, "color.png", "coverage.png", "geometry.png", 0.375, "train",
+            color_decode_scale=8.0,
+        )
+        targets = _decode_view(PNG_FIXTURE.resolve(), record, dataset.cameras[0], 2, 1)
+        np.testing.assert_allclose(
+            targets.premultiplied_color[0, 0], [2.0, 0.0, 0.0], atol=8.0 / 65535.0
+        )
+        self.assertAlmostEqual(0.5, float(targets.coverage[0, 0]), delta=1.0 / 65535.0)
+        np.testing.assert_array_equal(targets.premultiplied_color[0, 1], np.zeros(3))
+
     def test_translucent_surface_approximation_is_an_explicit_material_semantic(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -121,7 +136,7 @@ class DatasetAdapterTests(unittest.TestCase):
         first = load_dataset(DATASET_FIXTURE)
         second = load_dataset(DATASET_FIXTURE)
         self.assertEqual(
-            "E89775D07A44F382A00E3FB75942C2229D5ACE8A64ED073D615743970E20B44A",
+            "BFEF0F9C7F55B28BE0B8B168424CE36975220FEF987042E0B7A115C4D964B1B2",
             first.dataset_sha256,
         )
         self.assertEqual(first.dataset_sha256, second.dataset_sha256)
@@ -327,7 +342,7 @@ class DatasetAdapterTests(unittest.TestCase):
             shutil.copytree(DATASET_FIXTURE, root)
             manifest_path = root / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["schema"] = "gosmos-model-to-gs/v2"
+            manifest["schema"] = "gosmos-model-to-gs/v1"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaises(ContractError) as raised:
                 load_dataset(root)
@@ -458,7 +473,22 @@ class DatasetAdapterTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            document = make_request(DATASET_FIXTURE.resolve())
+            dataset_path = root / "dataset"
+            shutil.copytree(DATASET_FIXTURE, dataset_path)
+            original_dataset = load_dataset(dataset_path)
+            initial_path = dataset_path / "initial_points.ply"
+            initial_path.write_text(initial_path.read_text().replace(
+                "0.10000000000000001 -0.29999999999999999", "0.10000000000000001 0"
+            ), encoding="ascii")
+            manifest = json.loads((dataset_path / "manifest.json").read_text())
+            for item in manifest["files"]:
+                content = (dataset_path / item["path"]).read_bytes()
+                item.update(sha256=hashlib.sha256(content).hexdigest().upper(), bytes=len(content))
+            surface = _dataset_hash_surface(manifest, original_dataset.views,
+                                           {item["path"]: item["sha256"] for item in manifest["files"]})
+            manifest["dataset_sha256"] = hashlib.sha256(surface.encode()).hexdigest().upper()
+            (dataset_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            document = make_request(dataset_path.resolve())
             document["output"]["path"] = str(root / "output")
             document["training"]["fixed_updates"] = 3
             document["training"]["budget"] = {"target": 1, "peak": 1}
@@ -535,7 +565,15 @@ class DatasetAdapterTests(unittest.TestCase):
 
             import torch
 
+            payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            self.assertEqual("gosmos-training-checkpoint-payload/v2", payload["schema"])
+            self.assertIn("history", payload["density_evidence_state"])
+            self.assertEqual(2, payload["surface_demand_state"]["cycle"])
+
             for mutation_name, mutate in (
+                ("missing-density-state", lambda payload: payload.pop("density_evidence_state")),
+                ("missing-demand-state", lambda payload: payload.pop("surface_demand_state")),
+                ("invalid-safety-history", lambda payload: payload["density_evidence_state"].__setitem__("history", {"bad": (-1, 0)})),
                 (
                     "missing-appearance",
                     lambda payload: payload.pop("appearance_reference_colors"),

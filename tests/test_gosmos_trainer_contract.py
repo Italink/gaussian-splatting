@@ -76,7 +76,7 @@ class TrainerRequestTests(unittest.TestCase):
         document = make_request()
         validate_request(document, make_capabilities())
         self.assertEqual(
-            "CCDA2C9B0ED14E7EBEF4A845E4BB4F84AC55B9125D3DC2C45058A00171891691",
+            "2D6809C818C504EA5953A9321D96A5809E30B82864DEA7CE82E3BF44AC48A424",
             document["request_sha256"],
         )
         self.assertEqual(

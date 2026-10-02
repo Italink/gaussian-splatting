@@ -46,11 +46,30 @@ def _target(index: int, split: str, color: tuple[float, float, float]) -> ViewTa
 
 
 class AppearanceInitializationTests(unittest.TestCase):
+    def test_hdr_appearance_survives_candidate_initialization(self) -> None:
+        from gosmos_trainer.density import BudgetEnvelope, load_density_policy
+        from gosmos_trainer.contract import DENSITY_POLICY
+
+        pool = CandidatePool(
+            positions=np.array([[0.0, 0.0, 2.0]]),
+            normals=np.array([[0.0, 0.0, -1.0]]),
+            colors=np.full((1, 3), 0.5, dtype=np.float32),
+            material_indices=np.zeros(1, dtype=np.int32),
+            priorities=np.ones(1, dtype=np.float64),
+        )
+        target = _target(0, "train", (3.0, 0.4, 0.6))
+        dataset = SimpleNamespace(candidates=pool, views=(target.record,), load_view=lambda _: target)
+        initialized, observed, _ = _appearance_initialized_pool(dataset)
+        self.assertEqual(observed, 1)
+        np.testing.assert_allclose(initialized.colors[0], [3.0, 0.4, 0.6])
+        snapshot = load_density_policy(DENSITY_POLICY).initialize(initialized, BudgetEnvelope(1, 2))
+        self.assertAlmostEqual(snapshot.gaussians[0].trainable.sh_dc[0] * 0.28209479177387814 + 0.5, 3.0)
+
     def test_train_views_initialize_visible_color_and_fill_same_material(self) -> None:
         pool = CandidatePool(
             positions=np.array([[0.0, 0.0, 2.0], [10.0, 0.0, 2.0]]),
             normals=np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]]),
-            colors=np.full((2, 3), 128, dtype=np.uint8),
+            colors=np.full((2, 3), 128 / 255.0, dtype=np.float32),
             material_indices=np.zeros(2, dtype=np.int32),
             priorities=np.ones(2, dtype=np.float64),
         )
@@ -68,16 +87,16 @@ class AppearanceInitializationTests(unittest.TestCase):
 
         self.assertEqual(1, observed)
         self.assertEqual(1, train_views)
-        np.testing.assert_array_equal(
+        np.testing.assert_allclose(
             initialized.colors,
-            np.array([[51, 102, 153], [51, 102, 153]], dtype=np.uint8),
+            np.array([[0.2, 0.4, 0.6], [0.2, 0.4, 0.6]], dtype=np.float32),
         )
 
     def test_depth_mismatch_preserves_original_candidate_color(self) -> None:
         pool = CandidatePool(
             positions=np.array([[0.0, 0.0, 1.0]]),
             normals=np.array([[0.0, 0.0, -1.0]]),
-            colors=np.array([[10, 20, 30]], dtype=np.uint8),
+            colors=np.array([[10, 20, 30]], dtype=np.float32) / 255.0,
             material_indices=np.zeros(1, dtype=np.int32),
             priorities=np.ones(1, dtype=np.float64),
         )
@@ -134,7 +153,7 @@ class AppearanceInitializationTests(unittest.TestCase):
         pool = CandidatePool(
             positions=np.array([[0.0, 0.0, 1.0]]),
             normals=np.array([[0.0, 0.0, -1.0]]),
-            colors=np.array([[128, 128, 128]], dtype=np.uint8),
+            colors=np.full((1, 3), 128 / 255.0, dtype=np.float32),
             material_indices=np.zeros(1, dtype=np.int32),
             priorities=np.ones(1, dtype=np.float64),
         )
@@ -172,7 +191,7 @@ class AppearanceInitializationTests(unittest.TestCase):
         pool = CandidatePool(
             positions=np.array([[0.0, 0.0, 1.0]]),
             normals=np.array([[0.0, 0.0, -1.0]]),
-            colors=np.array([[128, 128, 128]], dtype=np.uint8),
+            colors=np.full((1, 3), 128 / 255.0, dtype=np.float32),
             material_indices=np.zeros(1, dtype=np.int32),
             priorities=np.ones(1, dtype=np.float64),
         )

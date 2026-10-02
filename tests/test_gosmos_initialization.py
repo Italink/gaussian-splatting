@@ -13,7 +13,7 @@ from gosmos_trainer.contract import (
 from gosmos_trainer.dataset import CANDIDATE_SCHEMA, load_dataset
 from gosmos_trainer.initialization import SeedSetError, load_seed_set
 
-FIXTURE = Path(__file__).parent / "fixtures" / "gosmos_model_to_gs_v1"
+FIXTURE = Path(__file__).parent / "fixtures" / "gosmos_model_to_gs_v2"
 
 
 def sha256_file(path: Path) -> str:

@@ -16,6 +16,9 @@ from gosmos_trainer.density import (
     CHANNEL_PRESSURE,
     CHANNEL_RGB,
     CHANNEL_SHELL,
+    PRUNE,
+    RESEED,
+    SURFACE_REFINEMENT,
     JOINT_ALLOCATION,
     BudgetEnvelope,
     CandidateSource,
@@ -25,6 +28,7 @@ from gosmos_trainer.density import (
     SurfaceDemand,
     load_density_policy,
 )
+from gosmos_trainer.surface import SurfaceMesh, SurfaceQuery
 
 try:
     import torch
@@ -83,7 +87,7 @@ def _snapshot_and_plan():
             dtype=np.float64,
         ),
         normals=np.asarray([[0.0, 0.0, 1.0]] * 3, dtype=np.float64),
-        colors=np.asarray([[0, 0, 0], [128, 64, 32], [255, 255, 255]], dtype=np.uint8),
+        colors=np.asarray([[0, 0, 0], [128, 64, 32], [255, 255, 255]], dtype=np.float32) / 255.0,
         material_indices=np.zeros(3, dtype=np.int64),
         priorities=np.asarray([0.1, 0.5, 0.9], dtype=np.float64),
     )
@@ -141,6 +145,114 @@ def _snapshot_and_plan():
     torch is not None and torch.cuda.is_available(), "CUDA is required"
 )
 class DensityTorchIntegrationTests(unittest.TestCase):
+    def test_training_checkpoint_preserves_pending_safety_and_demand_history(self):
+        from gosmos_trainer.training import (
+            _DensityEvidenceAccumulator, _SurfaceDemandAccumulator,
+            _save_checkpoint, _load_checkpoint,
+        )
+        snapshot, _ = _snapshot_and_plan()
+        model, metadata = self._model(snapshot)
+        evidence = _DensityEvidenceAccumulator(torch)
+        demands = _SurfaceDemandAccumulator(torch)
+        evidence.load_state_dict({"history": {metadata[0].stable_id: (1, 1)}, "records": []}, device="cuda")
+        demands.load_state_dict({"cycle": 1, "history": {"surface-demand": (0, 1)}, "pending": {}})
+        count = len(metadata)
+        gaussian = SimpleNamespace(
+            visibility=torch.ones(count, dtype=torch.bool, device="cuda"),
+            contribution=torch.ones(count, device="cuda"), projected_footprint=torch.ones(count, device="cuda"),
+            hard_shell_eligible=torch.tensor([False, True], device="cuda"),
+            surface_distance_meters=torch.tensor([0.1, 0.], device="cuda"),
+            optimization_pressure=lambda: torch.zeros(count, device="cuda"),
+        )
+        result = SimpleNamespace(evidence=SimpleNamespace(gaussian=gaussian, pixel_channels=()),
+                                 diagnostic=lambda term: None)
+        evidence.add(result, 0, free_space=torch.tensor([0.2, 0.], device="cuda"))
+        compatibility = {"budget": {"target": 2, "peak": 2}}
+        restored_evidence = _DensityEvidenceAccumulator(torch)
+        restored_demands = _SurfaceDemandAccumulator(torch)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "checkpoint.pt"
+            _save_checkpoint(path, model, metadata, 2, compatibility, 2, 0.1,
+                             torch.zeros((count, 3), device="cuda"), torch,
+                             evidence_accumulator=evidence, demand_accumulator=demands)
+            restored_model = GaussianModel(3)
+            restored_metadata, update, *_ = _load_checkpoint(
+                path, restored_model, (SimpleNamespace(image_name="camera"),), _training_args(),
+                compatibility, 4, torch, evidence_accumulator=restored_evidence,
+                demand_accumulator=restored_demands,
+            )
+        self.assertEqual(2, update)
+        self.assertEqual(metadata, restored_metadata)
+        self.assertEqual(demands.state_dict(), restored_demands.state_dict())
+        original = evidence.aggregate_compact(metadata)
+        resumed = restored_evidence.aggregate_compact(restored_metadata)
+        np.testing.assert_array_equal([2, 0], resumed.hard_shell_cycles)
+        policy = load_density_policy(DENSITY_POLICY)
+        def plan(rows, observations):
+            return policy.plan_compact_growth(rows, observations, (), DensityPhase(JOINT_ALLOCATION, True, True),
+                                               BudgetEnvelope(2, 2), cycle=3)
+        self.assertEqual(plan(metadata, original).plan_sha256, plan(restored_metadata, resumed).plan_sha256)
+        for source_group, restored_group in zip(model.optimizer.param_groups, restored_model.optimizer.param_groups):
+            torch.testing.assert_close(source_group["params"][0], restored_group["params"][0])
+            torch.testing.assert_close(model.optimizer.state[source_group["params"][0]]["exp_avg"],
+                                       restored_model.optimizer.state[restored_group["params"][0]]["exp_avg"])
+
+    def test_compact_safety_apply_preserves_survivors_and_resets_reseed_moments(self):
+        snapshot, _ = _snapshot_and_plan()
+        policy = load_density_policy(DENSITY_POLICY)
+        victim = snapshot.gaussians[0].metadata.stable_id
+        for reseed in (False, True):
+            with self.subTest(reseed=reseed):
+                model, metadata = self._model(snapshot)
+                observations = tuple(GaussianObservation(
+                    view_id=f"view-{index}", stratum="silhouette" if index % 2 else "global",
+                    stable_id=item.stable_id, visible=True, contribution=1., projected_footprint=1.,
+                    hard_shell_eligible=item.stable_id != victim, invalid=False, redundant=False,
+                    free_space_cycles=0, hard_shell_cycles=2 if item.stable_id == victim else 0,
+                    low_utility_cycles=0, channels=_channels(),
+                ) for item in metadata for index in range(3))
+                demand = SurfaceDemand(CandidateSource(
+                    "reseed-detail", (0.005, 0., 0.), (0., 0., 1.), None, (3.5, 0.2, 0.4), 0, 1., True, 0.01,
+                ), 3, _channels(**{CHANNEL_RGB: 1.}))
+                demands = (demand,) if reseed else ()
+                aggregated = policy.aggregate_evidence(snapshot, policy.evidence_window(snapshot, observations, demands))
+                plan = policy.plan_compact_growth(metadata, aggregated, demands,
+                                                  DensityPhase(SURFACE_REFINEMENT, False, True),
+                                                  BudgetEnvelope(2, 2), cycle=3)
+                survivor = next(index for index, item in enumerate(metadata) if item.stable_id != victim)
+                old_xyz = model._xyz[survivor].detach().clone()
+                old_moment = model.optimizer.state[model._xyz]["exp_avg"][survivor].clone()
+                final = density_torch_module.apply_compact_plan_to_gaussian_model(model, metadata, plan)
+                self.assertEqual(RESEED if reseed else PRUNE, plan.mutations[0].kind)
+                self.assertEqual(2 if reseed else 1, len(final))
+                torch.testing.assert_close(model._xyz[0], old_xyz)
+                torch.testing.assert_close(model.optimizer.state[model._xyz]["exp_avg"][0], old_moment)
+                if reseed:
+                    torch.testing.assert_close(model.optimizer.state[model._xyz]["exp_avg"][1], torch.zeros(3, device="cuda"))
+                    torch.testing.assert_close(model._features_dc[1, 0] * 0.28209479177387814 + 0.5,
+                                               torch.tensor(demand.source.base_color, device="cuda"))
+
+    def test_compact_new_children_project_to_surface_without_binding_survivors(self):
+        snapshot, _ = _snapshot_and_plan()
+        parent = snapshot.gaussians[0]
+        model, metadata = self._model(snapshot)
+        parent_index = next(index for index, item in enumerate(metadata) if item.stable_id == parent.metadata.stable_id)
+        with torch.no_grad():
+            model._xyz[parent_index, 2] = 0.004
+        old_xyz = model._xyz.detach().clone()
+        vertices = np.array([[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]])
+        query = SurfaceQuery(SurfaceMesh(vertices, np.tile([0., 0., 1.], (4, 1)), np.zeros((4, 4)),
+                                         np.array([[0, 1, 2], [0, 2, 3]]), np.array([0, 0])))
+        plan = self._compact_gradient_plan(snapshot, parent, 32.)
+        final = density_torch_module.apply_compact_plan_to_gaussian_model(model, metadata, plan, surface_query=query)
+        for index, item in enumerate(final):
+            if item.stable_id in {row.stable_id for row in metadata}:
+                previous = next(offset for offset, row in enumerate(metadata) if row.stable_id == item.stable_id)
+                torch.testing.assert_close(model._xyz[index], old_xyz[previous])
+            else:
+                self.assertEqual(0., float(model._xyz[index, 2]))
+                np.testing.assert_allclose(item.anchor.position, model._xyz[index].detach().cpu().numpy(), atol=1.0e-7)
+
     def _model(self, snapshot, max_sh_degree=3):
         model = GaussianModel(max_sh_degree)
         metadata = install_initial_snapshot(
@@ -210,7 +322,7 @@ class DensityTorchIntegrationTests(unittest.TestCase):
                 [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]], dtype=np.float64
             ),
             normals=np.asarray([[0.0, 0.0, 1.0]] * 2, dtype=np.float64),
-            colors=np.asarray([[0, 0, 0], [255, 255, 255]], dtype=np.uint8),
+            colors=np.asarray([[0, 0, 0], [1, 1, 1]], dtype=np.float32),
             material_indices=np.zeros(2, dtype=np.int64),
             priorities=np.asarray([0.5, 0.5], dtype=np.float64),
         )

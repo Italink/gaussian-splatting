@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,8 @@ from torch import Tensor, nn
 from .density import (
     COMPACT_MUTATION_PLAN_SCHEMA,
     MUTATION_PLAN_SCHEMA,
+    PRUNE,
+    RESEED,
     SPLIT,
     CompactMutationPlan,
     DensityContractError,
@@ -242,6 +245,7 @@ def apply_compact_plan_to_gaussian_model(
     plan: CompactMutationPlan,
     *,
     commit_hook: Callable[[int, str], None] | None = None,
+    surface_query: Any = None,
 ) -> tuple[GaussianMetadata, ...]:
     if plan.schema != COMPACT_MUTATION_PLAN_SCHEMA or model.optimizer is None:
         raise DensityContractError(
@@ -260,7 +264,7 @@ def apply_compact_plan_to_gaussian_model(
 
     old_index = {item.stable_id: index for index, item in enumerate(metadata)}
     removed_ids = {
-        mutation.parent_id for mutation in plan.mutations if mutation.kind == SPLIT
+        mutation.parent_id for mutation in plan.mutations if mutation.kind in (PRUNE, RESEED, SPLIT)
     }
     outputs = tuple(
         output for mutation in plan.mutations for output in mutation.outputs
@@ -321,7 +325,10 @@ def apply_compact_plan_to_gaussian_model(
     geometry_groups = {"xyz", "scaling", "rotation"}
     source_rows = _all_parameter_rows(
         tuple(output.state for output in outputs), device, model.get_xyz.dtype
-    )
+    ) if outputs else {
+        name: groups[name]["params"][0].new_empty((0, *groups[name]["params"][0].shape[1:]))
+        for name in _GROUP_ATTRIBUTES
+    }
     for name in _GROUP_ATTRIBUTES:
         group = groups[name]
         old_parameter = group["params"][0]
@@ -396,6 +403,17 @@ def apply_compact_plan_to_gaussian_model(
             new_values = new_values + _rotate_vectors_wxyz(
                 local_offset, parent_rotation
             )
+            if surface_query is not None and outputs:
+                closest, normals, triangles = surface_query.nearest_arrays(new_values.detach().cpu().numpy())
+                new_values = torch.as_tensor(closest, device=device, dtype=new_values.dtype)
+                final_metadata = tuple(metadata[index] for index in retained_old_values) + tuple(
+                    replace(output.state.metadata, anchor=replace(
+                        output.state.metadata.anchor,
+                        position=tuple(float(value) for value in closest[index]),
+                        normal=tuple(float(value) for value in normals[index]),
+                        material_index=int(surface_query.mesh.material_indices[triangles[index]]),
+                    )) for index, output in enumerate(outputs)
+                )
         values = torch.cat((retained, new_values), dim=0)
         candidate = nn.Parameter(values.contiguous().requires_grad_(True))
         candidates[name] = candidate
