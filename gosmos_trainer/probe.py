@@ -136,7 +136,7 @@ def build_capabilities(
     }
     contracts = {
         "requests": [REQUEST_SCHEMA],
-        "datasets": [DATASET_SCHEMA],
+        "datasets": [DATASET_SCHEMA, "gosmos-scene-capture/v1"],
         "rasterizers": [RASTERIZER_CONTRACT],
         "supervision_profiles": list(SUPERVISION_PROFILES),
         "density_policies": list(DENSITY_POLICIES),

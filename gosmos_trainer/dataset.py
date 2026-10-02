@@ -19,6 +19,7 @@ from .contract import (
     ALL_TRAIN_VIEW_SPLIT_POLICY,
     BENCHMARK_HOLDOUT_VIEW_SPLIT_POLICY,
     DATASET_SCHEMA,
+    SCENE_DATASET_SCHEMA,
     VIEW_SPLIT_POLICIES,
     ContractError,
 )
@@ -151,6 +152,7 @@ class ViewRecord:
     inverse_depth_scale: float
     split: str
     color_decode_scale: float = 1.0
+    allow_missing_geometry: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,12 +186,13 @@ class GosmosDataset:
     cameras: tuple[Camera, ...]
     materials: tuple[MaterialRecord, ...]
     views: tuple[ViewRecord, ...]
-    surface: SurfaceMesh
-    surface_query: SurfaceQuery
+    surface: SurfaceMesh | None
+    surface_query: SurfaceQuery | None
     candidates: CandidatePool
     _packed_view_cache: dict[int, PackedViewTargets] | None = field(
         default=None, repr=False, compare=False
     )
+    schema: str = DATASET_SCHEMA
 
     def load_view(self, camera_index: int) -> ViewTargets:
         if not 0 <= camera_index < len(self.views):
@@ -666,7 +669,7 @@ def _load_cameras(root: Path, width: int, height: int) -> tuple[Camera, ...]:
     return tuple(cameras)
 
 
-def _load_materials(root: Path) -> tuple[MaterialRecord, ...]:
+def _load_materials(root: Path, allow_captured: bool = False) -> tuple[MaterialRecord, ...]:
     value = _load_json(root / "materials.json", "material semantics")
     _exact_fields(value, {"schema", "materials"}, "materials")
     if value.get("schema") != MATERIAL_SCHEMA:
@@ -693,11 +696,7 @@ def _load_materials(root: Path) -> tuple[MaterialRecord, ...]:
         classification = _string(
             record, "classification", f"material[{expected_index}]"
         )
-        if classification not in {
-            "opaque",
-            "masked",
-            "translucent-approximation",
-        }:
+        if classification not in {"opaque", "masked", "translucent-approximation"} and not (allow_captured and classification == "captured"):
             _fail(
                 "dataset_material_unsupported",
                 f"Unsupported material classification: {classification}",
@@ -967,7 +966,7 @@ def _decode_packed_view(
             "dataset_invalid",
             f"View {record.camera_index} color is not premultiplied by Coverage",
         )
-    if validate and (geometry_raw[..., 3][foreground] == 0).any():
+    if validate and not record.allow_missing_geometry and (geometry_raw[..., 3][foreground] == 0).any():
         _fail(
             "dataset_coordinate_invalid",
             f"View {record.camera_index} foreground has non-positive inverse-Z",
@@ -1040,7 +1039,7 @@ def _dataset_hash_surface(
     file_hashes: Mapping[str, str],
 ) -> str:
     surface = (
-        f"{DATASET_SCHEMA}\n"
+        f"{manifest['schema']}\n"
         f"source:{manifest['source_sha256']}\n"
         f"camera:{manifest['camera_sha256']}\n"
         f"material:{manifest['material_sha256']}\n"
@@ -1083,7 +1082,7 @@ def load_dataset(
         )
     manifest = _load_json(root / "manifest.json", "Dataset manifest")
     _exact_fields(manifest, _MANIFEST_FIELDS, "manifest")
-    if manifest.get("schema") != expected_schema or expected_schema != DATASET_SCHEMA:
+    if manifest.get("schema") != expected_schema or expected_schema not in {DATASET_SCHEMA, SCENE_DATASET_SCHEMA}:
         _fail(
             "dataset_unsupported_version",
             f"Unsupported Dataset schema: {manifest.get('schema')}",
@@ -1220,10 +1219,12 @@ def load_dataset(
                     policy=view_split_policy,
                 ),
                 color_decode_scale=color_decode_scale,
+                allow_missing_geometry=expected_schema == SCENE_DATASET_SCHEMA,
             )
         )
     view_tuple = tuple(views)
-    expected_artifacts = _CORE_ARTIFACTS | view_paths
+    core_artifacts = _CORE_ARTIFACTS - {"surface.ply"} if expected_schema == SCENE_DATASET_SCHEMA else _CORE_ARTIFACTS
+    expected_artifacts = core_artifacts | view_paths
     if set(file_hashes) != expected_artifacts:
         _fail(
             "dataset_invalid",
@@ -1247,11 +1248,11 @@ def load_dataset(
     cameras = _load_cameras(root, width, height)
     if len(cameras) != len(view_tuple):
         _fail("dataset_coordinate_invalid", "Camera and view counts differ")
-    materials = _load_materials(root)
-    surface = _load_surface(root, len(materials))
+    materials = _load_materials(root, allow_captured=expected_schema == SCENE_DATASET_SCHEMA)
+    surface = _load_surface(root, len(materials)) if expected_schema == DATASET_SCHEMA else None
     candidates = _load_candidates(root, len(materials))
     try:
-        surface_query = SurfaceQuery(surface)
+        surface_query = SurfaceQuery(surface) if surface is not None else None
     except ValueError as error:
         _fail("dataset_invalid", f"surface.ply is invalid: {error}")
     unknown_cache_splits = cache_packed_splits - {
@@ -1299,5 +1300,6 @@ def load_dataset(
         surface_query,
         candidates,
         packed_cache or None,
+        expected_schema,
     )
     return dataset

@@ -130,7 +130,7 @@ def _validate_lifecycle(payload: dict[str, Any]) -> bool:
             and _is_integer(payload["views"], 1)
             and _is_integer(payload["training_views"], 1)
             and _is_string(payload["view_split_policy"])
-            and _is_integer(payload["surface_triangles"], 1)
+            and _is_integer(payload["surface_triangles"], 0)
             and _is_integer(payload["candidates"], 1)
         )
     if state in {"seed_set_validated", "seed_set_loaded"}:

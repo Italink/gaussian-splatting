@@ -1,5 +1,15 @@
 # Gosmos Trainer Adapter
 
+## Actor Scene Capture Training
+
+`gosmos-scene-capture/v1` 配套使用 `gosmos-capture-supervision/v1` 与 `gosmos-capture-density/v1`。三者通过 capabilities、request、Dataset hash 与 checkpoint compatibility 显式绑定。加载时需传入 `load_dataset(path, expected_schema="gosmos-scene-capture/v1")`；默认加载仍严格使用 Static Mesh exact-geometry contract。
+
+Scene Dataset 保留原有 camera、PNG16 moments、HDR decode、transform、material metadata 与 Initial Points 格式，但不包含 `surface.ply`，`surface` 与 `surface_query` 均为 `None`。Coverage 来自选中 Primitive 的 foreground；缺失 depth/normal 以零 moment 表示，相应 loss 只消费有效 channel，不能执行 source-triangle Surface Shell 或 Surface Anchor queries。
+
+UE 从 foreground/camera 初始化 seeds：有 depth 时 back-project；无 depth 时使用 selection bounds center 所在 camera-depth plane。Seed 数量受 target、peak 与 65,536 上限约束。Trainer 使用 fixed capture seeds，优化 XYZ、scale、rotation、opacity 与 SH DC，支持 RGB/Coverage 与有效 geometry moment loss，不执行 source-aware clone/split/reseed。这个 density policy 的数量上限不表示必然达到 target budget。
+
+Scene checkpoint payload 使用独立 `gosmos-capture-checkpoint-payload/v1`，保存模型、Adam、RNG、update、loss 与 compatibility fingerprints。不同 Dataset、Trainer、supervision/density、seed、update budget 或 Gaussian budget 明确拒绝 resume；旧 exact-geometry payload 也不能混用。输出继续使用 standard Graphdeco PLY 与 common Gosmos Result Validator/build/publish。
+
 ## Native Raster Geometry Moments
 
 Trainer capability 现在声明 `rasterizers = ["gosmos-raster-moments/v1"]`。preflight 会读取 native extension 的 `rasterizer_contract()`；Python/native ABI 不匹配时 `ready=false`，geometry path 也会 fail closed。

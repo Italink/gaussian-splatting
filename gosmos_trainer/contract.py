@@ -13,6 +13,9 @@ CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v1"
 OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
 BASECOLOR_SH_DEGREE = 0
 DATASET_SCHEMA = "gosmos-model-to-gs/v2"
+SCENE_DATASET_SCHEMA = "gosmos-scene-capture/v1"
+SCENE_SUPERVISION_PROFILE = "gosmos-capture-supervision/v1"
+SCENE_DENSITY_POLICY = "gosmos-capture-density/v1"
 ALL_TRAIN_VIEW_SPLIT_POLICY = "all_train"
 BENCHMARK_HOLDOUT_VIEW_SPLIT_POLICY = "benchmark_holdout"
 VIEW_SPLIT_POLICIES = frozenset(
@@ -30,12 +33,13 @@ INITIALIZATION_STRATEGIES = (
 RASTERIZER_CONTRACT = "gosmos-raster-moments/v1"
 SUPERVISION_PROFILE = "gosmos-exact-geometry/draft-1"
 RGB_ONLY_SUPERVISION_PROFILE = "gosmos-rgb-only-controlled/draft-1"
-SUPERVISION_PROFILES = (SUPERVISION_PROFILE, RGB_ONLY_SUPERVISION_PROFILE)
+SUPERVISION_PROFILES = (SUPERVISION_PROFILE, RGB_ONLY_SUPERVISION_PROFILE, SCENE_SUPERVISION_PROFILE)
 DENSITY_POLICY = "gosmos-source-aware-density/draft-1"
-DENSITY_POLICIES = (DENSITY_POLICY,)
+DENSITY_POLICIES = (DENSITY_POLICY, SCENE_DENSITY_POLICY)
 SUPPORTED_TRAINING_VARIANTS = (
     (SUPERVISION_PROFILE, DENSITY_POLICY),
     (RGB_ONLY_SUPERVISION_PROFILE, DENSITY_POLICY),
+    (SCENE_SUPERVISION_PROFILE, SCENE_DENSITY_POLICY),
 )
 
 _TOP_LEVEL_FIELDS = {
@@ -276,6 +280,9 @@ def validate_request(
             "unsupported_variant",
             "supervision_profile and density_policy do not form a supported variant",
         )
+    expected_dataset = SCENE_DATASET_SCHEMA if supervision_profile == SCENE_SUPERVISION_PROFILE else DATASET_SCHEMA
+    if dataset_schema != expected_dataset:
+        raise ContractError("unsupported_variant", "Dataset schema and supervision profile do not match")
     _require_integer(training, "seed", 0)
     _require_integer(training, "fixed_updates", 1)
     _validate_shell_multiplier(training.get("surface_shell_tolerance_multiplier"))

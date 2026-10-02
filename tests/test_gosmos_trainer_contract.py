@@ -11,6 +11,8 @@ from gosmos_trainer.contract import (
     DENSITY_POLICY,
     OUTPUT_PROFILE,
     RGB_ONLY_SUPERVISION_PROFILE,
+    SCENE_DENSITY_POLICY,
+    SCENE_SUPERVISION_PROFILE,
     REQUEST_SCHEMA,
     SEED_SET_REFERENCE_SCHEMA,
     SUPERVISION_PROFILE,
@@ -127,11 +129,12 @@ class TrainerRequestTests(unittest.TestCase):
         self.assertEqual("unsupported_capability", raised.exception.code)
 
     def test_supported_training_variants_are_the_exact_current_matrix(self) -> None:
-        self.assertEqual((DENSITY_POLICY,), DENSITY_POLICIES)
+        self.assertEqual((DENSITY_POLICY, SCENE_DENSITY_POLICY), DENSITY_POLICIES)
         self.assertEqual(
             (
                 (SUPERVISION_PROFILE, DENSITY_POLICY),
                 (RGB_ONLY_SUPERVISION_PROFILE, DENSITY_POLICY),
+                (SCENE_SUPERVISION_PROFILE, SCENE_DENSITY_POLICY),
             ),
             SUPPORTED_TRAINING_VARIANTS,
         )

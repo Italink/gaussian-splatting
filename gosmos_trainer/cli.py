@@ -43,6 +43,7 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
         )
         dataset = load_dataset(
             Path(document["dataset"]["path"]),
+            expected_schema=document["dataset"]["schema"],
             view_split_policy=view_split_policy,
             cache_packed_splits=frozenset({"train"}),
         )
@@ -69,12 +70,15 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
             "views": len(dataset.views),
             "training_views": len(dataset.views_for_split("train")),
             "view_split_policy": view_split_policy,
-            "surface_triangles": len(dataset.surface.triangles),
+            "surface_triangles": len(dataset.surface.triangles) if dataset.surface is not None else 0,
             "candidates": len(dataset.candidates.positions),
         },
     )
     try:
-        from .training import execute_training
+        if dataset.surface is None:
+            from .scene_training import execute_scene_training as execute_training
+        else:
+            from .training import execute_training
 
         summary = execute_training(document, dataset, capabilities, event_writer)
     except Exception as error:  # noqa: BLE001

@@ -17,6 +17,7 @@ from gosmos_trainer.contract import (
     CAPABILITIES_SCHEMA,
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
+    SCENE_DATASET_SCHEMA,
     OUTPUT_PROFILE,
     RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
@@ -53,7 +54,7 @@ def make_capabilities() -> dict:
             "requests": [REQUEST_SCHEMA],
             "datasets": [DATASET_SCHEMA],
             "supervision_profiles": ["gosmos-exact-geometry/draft-1"],
-            "density_policies": ["gosmos-source-aware-density/draft-1"],
+            "density_policies": ["gosmos-source-aware-density/draft-1", "gosmos-capture-density/v1"],
             "output_profiles": [OUTPUT_PROFILE],
             "checkpoints": [CHECKPOINT_SCHEMA],
         },
@@ -381,16 +382,17 @@ class DatasetAdapterTests(unittest.TestCase):
         )
         self.assertTrue(capabilities["ready"])
         self.assertFalse(incomplete_environment["ready"])
-        self.assertEqual([DATASET_SCHEMA], capabilities["contracts"]["datasets"])
+        self.assertEqual([DATASET_SCHEMA, SCENE_DATASET_SCHEMA], capabilities["contracts"]["datasets"])
         self.assertEqual(
             [
                 "gosmos-exact-geometry/draft-1",
                 "gosmos-rgb-only-controlled/draft-1",
+                "gosmos-capture-supervision/v1",
             ],
             capabilities["contracts"]["supervision_profiles"],
         )
         self.assertEqual(
-            ["gosmos-source-aware-density/draft-1"],
+            ["gosmos-source-aware-density/draft-1", "gosmos-capture-density/v1"],
             capabilities["contracts"]["density_policies"],
         )
         self.assertEqual(
