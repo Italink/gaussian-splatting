@@ -32,6 +32,7 @@ def render(
     override_color=None,
     use_trained_exp=False,
     geometry_moments=False,
+    transmittance_early_out=True,
 ):
     """
     Render the scene.
@@ -67,6 +68,7 @@ def render(
         debug=pipe.debug,
         antialiasing=pipe.antialiasing,
         geometry_moments=geometry_moments,
+        transmittance_early_out=transmittance_early_out,
     )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
