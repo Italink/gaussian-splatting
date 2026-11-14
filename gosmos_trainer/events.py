@@ -193,19 +193,21 @@ def _validate_payload(event_type: str, payload: dict[str, Any]) -> bool:
             and payload["completed"] <= payload["total"]
         )
     if event_type == "metric":
+        fields = {
+            "update", "loss", "appearance_reference_penalty", "appearance_gamut_penalty",
+            "phase", "gaussians", "active_sh_degree",
+        }
+        if "losses" in payload or "peak_gaussians" in payload:
+            fields |= {"losses", "peak_gaussians"}
+            losses = payload.get("losses")
+            if (not isinstance(losses, dict) or not losses
+                or not all(_is_string(name) and _is_number(value, -math.inf) for name, value in losses.items())
+                or not _is_integer(payload.get("peak_gaussians"), 1)
+                or not _is_integer(payload.get("gaussians"), 1)
+                or payload["peak_gaussians"] < payload["gaussians"]):
+                return False
         return (
-            _has_exact_fields(
-                payload,
-                {
-                    "update",
-                    "loss",
-                    "appearance_reference_penalty",
-                    "appearance_gamut_penalty",
-                    "phase",
-                    "gaussians",
-                    "active_sh_degree",
-                },
-            )
+            _has_exact_fields(payload, fields)
             and _is_integer(payload["update"], 1)
             and _is_number(payload["loss"])
             and _is_number(payload["appearance_reference_penalty"])

@@ -6,9 +6,25 @@
 
 Scene Dataset 保留原有 camera、PNG16 moments、HDR decode、transform、material metadata 与 Initial Points 格式，但不包含 `surface.ply`，`surface` 与 `surface_query` 均为 `None`。Coverage 来自选中 Primitive 的 foreground；缺失 depth/normal 以零 moment 表示，相应 loss 只消费有效 channel，不能执行 source-triangle Surface Shell 或 Surface Anchor queries。
 
-UE 从 foreground/camera 初始化 seeds：有 depth 时 back-project；无 depth 时使用 selection bounds center 所在 camera-depth plane。Seed 数量受 target、peak 与 65,536 上限约束。Trainer 使用 fixed capture seeds，优化 XYZ、scale、rotation、opacity 与 SH DC，支持 RGB/Coverage 与有效 geometry moment loss，不执行 source-aware clone/split/reseed。这个 density policy 的数量上限不表示必然达到 target budget。
+UE 按每个 camera 的实际 foreground pixels 分配 seeds：有 depth 时 back-project；无 depth 时使用 selection bounds center 所在 camera-depth plane。初始 seed 数量受 target、peak 与 65,536 上限约束；采样预算用于 foreground，不按整张图的背景面积稀释。Seed color 来自已累积的 linear color moments，normal 来自可用的 Capture normal。
+
+Trainer 优化 XYZ、scale、rotation、opacity 与 SH DC；RGB loss 对 foreground 单独归一化，并保留全图 RGB、Coverage、局部 structural similarity 和有效 geometry moments。初始 Gaussian local-Z 对齐 Capture normal，normal scale 比 tangent scale 更薄。前 80% updates 内按累计 screen-space gradient 的稳定次序选择需要细化的 Gaussian，执行受 target / transient peak 双预算约束的 split；没有 error pressure 时不会为了填满预算而增密。它不依赖 source triangles，不执行 exact Surface Shell / Surface Anchor queries。
 
 Scene checkpoint payload 使用独立 `gosmos-capture-checkpoint-payload/v1`，保存模型、Adam、RNG、update、loss 与 compatibility fingerprints。不同 Dataset、Trainer、supervision/density、seed、update budget 或 Gaussian budget 明确拒绝 resume；旧 exact-geometry payload 也不能混用。输出继续使用 standard Graphdeco PLY 与 common Gosmos Result Validator/build/publish。
+
+## Capture 与 PLY Color
+
+Static Mesh 与 Actor 的 Include Lighting 均保存未经过 exposure / tonemapping / color grading 的 linear scene radiance；关闭时保存 linear BaseColor。Capture 与 Conversion Source preview 关闭 Reflection Environment、SSR、Lumen Reflections、Fog / Volumetric Fog、Bloom，以及 Atmosphere / Cloud 合成。Actor 保留冻结的 Source World 灯光；独立 Static Mesh Asset 使用 Capture lighting settings。Preview Exposure 只影响显示，不烘焙进训练颜色。
+
+训练、loss 与 checkpoint 中的 SH DC 均表达 linear RGB。`gosmos-standard-3dgs-ply/v1` 的交换边界按 UE importer 的既有规则使用 extended sRGB OETF 编码后再写入 `f_dc_*`，importer 执行对应 EOTF，恢复 canonical linear RGB。负值沿 linear segment 延伸，HDR 不 clamp；geometry、opacity 与训练模型本身不变。不能把训练空间的 SH DC 原样写入 standard PLY，否则 UE 会再次执行 EOTF，使中间色变暗并改变色彩比例。
+
+`tests/fixtures/trainer_linear_color.ply` 同时由 Python export regression 与 UE `Gosmos.Ply.TrainerLinearColorExchange` 验证。直接使用 native Gaussian renderer 重放 standard PLY 时，应先将 sRGB SH DC 解码回 linear；旧版 Trainer 生成的 raw-linear PLY 需要显式使用 legacy linear 模式。
+
+## Training 进度
+
+`metric` event 在原有字段之外允许成对携带 `peak_gaussians` 与 `losses`。前者为本次 Trainer 执行中观测到的 Gaussian allocation peak，包含 split 的 transient points；后者为本次 update 实际参与优化的加权 loss contributions。Scene Capture 包含 RGB、SSIM、Coverage，以及有有效监督时的 Depth / Normal；缺失几何监督时省略对应项。所有 contributions 之和对应 Total Loss，不改变 loss weights 或 optimization。Exact-geometry path 使用已有 diagnostics；fast path 未计算明细时明确报告合计的 Supervision。
+
+Scene Capture 在首个 update、最终 update 和约每 0.5 秒发送一次 metrics。UE 通过既有 Backend progress text 展示 GS / Peak、Total Loss 和 component losses，进度条、iteration counts 与 elapsed time 保持独立。配对的 `progress` event 仍进入原始 log；UI 由同次 update 的 `metric` 刷新，避免临时清空明细。旧的基础 metric payload 继续支持，只展示已提供的计数与 Total，不虚构零值。
 
 ## Native Raster Geometry Moments
 

@@ -1,0 +1,25 @@
+ply
+format ascii 1.0
+comment gosmos_color_encoding extended-srgb
+element vertex 3
+property float x
+property float y
+property float z
+property float nx
+property float ny
+property float nz
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+end_header
+0 1 2 0 0 0 0.297174960374832153 0.166094094514846802 -0.0952848121523857117 0 0 0 0 1 0 0 0
+3 4 5 0 0 0 -1.63505315780639648 -1.7724529504776001 2.58148670196533203 0 0 0 0 1 0 0 0
+6 7 8 0 0 0 -6.35247373580932617 0.834318757057189941 4.69628047943115234 0 0 0 0 1 0 0 0

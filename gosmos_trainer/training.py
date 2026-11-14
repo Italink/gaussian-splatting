@@ -2009,9 +2009,22 @@ def _load_checkpoint(
 
 
 def _write_ply(model: Any, path: Path) -> None:
+    from plyfile import PlyData
+
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp.ply")
     model.save_ply(str(temporary))
+    # Standard PLY exchanges sRGB-encoded DC; optimization and checkpoints stay linear.
+    ply = PlyData.read(temporary, mmap=False)
+    vertices = ply["vertex"].data
+    for channel in range(3):
+        name = f"f_dc_{channel}"
+        linear = np.asarray(vertices[name], dtype=np.float64) * 0.28209479177387814 + 0.5
+        encoded = np.where(
+            linear <= 0.0031308, linear * 12.92, 1.055 * np.maximum(linear, 0.0) ** (1.0 / 2.4) - 0.055)
+        vertices[name] = (encoded - 0.5) / 0.28209479177387814
+    ply.comments = [*ply.comments, "gosmos_color_encoding extended-srgb"]
+    ply.write(temporary)
     os.replace(temporary, path)
 
 
@@ -2571,6 +2584,13 @@ def execute_training(
                     "phase": result.phase.name,
                     "gaussians": len(metadata),
                     "active_sh_degree": int(model.active_sh_degree),
+                    "peak_gaussians": peak_gaussians,
+                    "losses": {
+                        **({term.name: float(term.weighted_value.item()) for term in result.diagnostics}
+                           if result.diagnostics else {"supervision": float(result.total_loss.detach().item())}),
+                        "appearance_reference": float(appearance_reference_penalty.item()) * _APPEARANCE_REFERENCE_WEIGHT,
+                        "appearance_gamut": float(appearance_gamut_penalty.item()) * _APPEARANCE_GAMUT_WEIGHT,
+                    },
                 },
             )
         if completed == total_updates or completed % max(1, total_updates // 10) == 0:

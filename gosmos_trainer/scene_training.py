@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,23 +27,69 @@ SUPERVISION = {
 }
 DENSITY = {
     "schema": SCENE_DENSITY_POLICY,
-    "allocation": "fixed-capture-seeds-within-target-and-peak",
+    "allocation": "capture-gradient-ranked-budgeted-split",
     "maximum_initial_points": 65536,
+    "gradient_threshold": 0.0002,
+    "maximum_round_growth_fraction": 0.25,
+    "allocation_end_fraction": 0.8,
 }
 
 
-def capture_loss(rendered: dict[str, Any], target: Any, torch: Any) -> Any:
-    loss = (rendered["render"] - target.color).abs().mean()
-    loss = loss + SUPERVISION["coverage_weight"] * (rendered["alpha"] - target.coverage).abs().mean()
+def capture_loss_components(rendered: dict[str, Any], target: Any, torch: Any) -> tuple[Any, dict[str, Any]]:
+    difference = (rendered["render"] - target.color).abs()
+    foreground = (target.coverage > 1.0 / 255.0).to(difference.dtype)
+    foreground_l1 = (difference * foreground).sum() / (foreground.sum() * 3.0).clamp_min(1.0)
+    source, estimate = target.color, rendered["render"]
+    pool = torch.nn.functional.avg_pool2d
+    mean_source = pool(source, 3, 1, 1, count_include_pad=False)
+    mean_estimate = pool(estimate, 3, 1, 1, count_include_pad=False)
+    variance_source = pool(source.square(), 3, 1, 1, count_include_pad=False) - mean_source.square()
+    variance_estimate = pool(estimate.square(), 3, 1, 1, count_include_pad=False) - mean_estimate.square()
+    covariance = pool(source * estimate, 3, 1, 1, count_include_pad=False) - mean_source * mean_estimate
+    ssim = ((2.0 * mean_source * mean_estimate + 0.01**2) * (2.0 * covariance + 0.03**2)) / (
+        (mean_source.square() + mean_estimate.square() + 0.01**2)
+        * (variance_source + variance_estimate + 0.03**2)).clamp_min(1.0e-12)
+    components = {
+        "rgb": 0.8 * (0.75 * foreground_l1 + 0.25 * difference.mean()),
+        "ssim": 0.2 * (1.0 - ssim).mean(),
+        "coverage": SUPERVISION["coverage_weight"] * (rendered["alpha"] - target.coverage).abs().mean(),
+    }
+    loss = components["rgb"] + components["ssim"]
+    loss = loss + components["coverage"]
     depth_mask = target.inverse_depth > 0.0
     if depth_mask.any():
         relative = (rendered["inverse_depth_moment"] - target.inverse_depth).abs() / target.inverse_depth.clamp_min(1.0e-6)
-        loss = loss + SUPERVISION["depth_weight"] * relative[depth_mask].mean()
+        components["depth"] = SUPERVISION["depth_weight"] * relative[depth_mask].mean()
+        loss = loss + components["depth"]
     normal_mask = torch.linalg.vector_norm(target.normal, dim=0) > 1.0e-4
     if normal_mask.any():
         delta = (rendered["normal_moment"] - target.normal).abs().mean(dim=0)
-        loss = loss + SUPERVISION["normal_weight"] * delta[normal_mask].mean()
-    return loss
+        components["normal"] = SUPERVISION["normal_weight"] * delta[normal_mask].mean()
+        loss = loss + components["normal"]
+    return loss, components
+
+
+def capture_loss(rendered: dict[str, Any], target: Any, torch: Any) -> Any:
+    return capture_loss_components(rendered, target, torch)[0]
+
+
+def _densify_capture(model: Any, target: int, peak: int, torch: Any) -> tuple[int, int]:
+    count = len(model.get_xyz)
+    capacity = min(target - count, (peak - count) // 2, max(1, count // 4))
+    if capacity <= 0:
+        return 0, count
+    pressure = torch.nan_to_num((model.xyz_gradient_accum / model.denom.clamp_min(1.0)).squeeze(1), nan=0.0)
+    eligible = torch.nonzero(pressure >= DENSITY["gradient_threshold"], as_tuple=True)[0]
+    if eligible.numel() == 0:
+        return 0, count
+    order = torch.argsort(pressure[eligible], descending=True, stable=True)
+    selected = eligible[order[:capacity]]
+    mask = torch.zeros(count, device=model.get_xyz.device)
+    mask[selected] = 1.0
+    model.tmp_radii = model.max_radii2D.clone()
+    model.densify_and_split(mask, 0.5, 1.0)
+    model.tmp_radii = None
+    return len(selected), count + len(selected) * 2
 
 
 def _save(path: Path, model: Any, update: int, compatibility: dict[str, Any], loss: float, torch: Any) -> None:
@@ -127,6 +174,12 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         initial_scale = max(extent / max(math.sqrt(count), 1.0), 1.0e-4)
         model._scaling.nan_to_num_(nan=math.log(initial_scale), posinf=math.log(initial_scale), neginf=math.log(initial_scale))
         model._scaling.clamp_(min=math.log(extent * 1.0e-5), max=math.log(extent))
+        normals = torch.nn.functional.normalize(torch.tensor(pool.normals[indices], dtype=torch.float32, device="cuda"), dim=1)
+        rotations = torch.stack((1.0 + normals[:, 2], -normals[:, 1], normals[:, 0], torch.zeros_like(normals[:, 0])), dim=1)
+        antipodal = rotations.square().sum(1) < 1.0e-12
+        rotations[antipodal] = torch.tensor([0.0, 1.0, 0.0, 0.0], device="cuda")
+        model._rotation.copy_(torch.nn.functional.normalize(rotations, dim=1))
+        model._scaling[:, 2] -= math.log(4.0)
     arguments = _training_arguments(settings["fixed_updates"])
     model.training_setup(arguments)
     profile_fingerprint, density_fingerprint = sha256_json(SUPERVISION), sha256_json(DENSITY)
@@ -137,15 +190,19 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         completed, final_loss = _restore(Path(document["resume"]["checkpoint"]), model, arguments, compatibility, torch)
         writer.emit("lifecycle", {"state": "resumed", "completed": completed})
     count = len(model.get_xyz)
+    peak_count = count
+    allocation_start = min(500, max(50, settings["fixed_updates"] // 20))
+    allocation_interval = min(100, max(10, settings["fixed_updates"] // 50))
     writer.emit("lifecycle", {"state": "training", "completed": completed, "total": settings["fixed_updates"],
         "gaussians": count, "profile_fingerprint": profile_fingerprint, "density_fingerprint": density_fingerprint})
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
     pipeline = _pipeline_arguments()
+    last_metric_time = time.monotonic()
     for update in range(completed + 1, settings["fixed_updates"] + 1):
         camera_index = train_indices[random.randrange(len(train_indices))]
         model.update_learning_rate(update)
         rendered = render(cameras[camera_index], model, pipeline, background, geometry_moments=True)
-        loss = capture_loss(rendered, targets.get(camera_index), torch)
+        loss, components = capture_loss_components(rendered, targets.get(camera_index), torch)
         if not torch.isfinite(loss).item():
             raise TrainingError("training_nonfinite", "Capture Training produced a non-finite loss")
         loss.backward()
@@ -153,17 +210,29 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
             if parameter.grad is not None and not torch.isfinite(parameter.grad).all().item():
                 raise TrainingError("training_nonfinite", "Capture Training produced a non-finite gradient")
         with torch.no_grad():
+            if rendered["viewspace_points"].grad is not None:
+                visible = rendered["radii"] > 0
+                model.max_radii2D[visible] = torch.maximum(model.max_radii2D[visible], rendered["radii"][visible].float())
+                model.add_densification_stats(rendered["viewspace_points"], visible)
             model.optimizer.step()
             model.optimizer.zero_grad(set_to_none=True)
             model._scaling.clamp_(min=math.log(extent * 1.0e-5), max=math.log(extent))
             model._opacity.clamp_(-12.0, 12.0)
             model._features_dc.clamp_(min=-0.5 / 0.28209479177387814)
+            if allocation_start <= update < settings["fixed_updates"] * DENSITY["allocation_end_fraction"] and update % allocation_interval == 0:
+                _, live_count = _densify_capture(model, settings["budget"]["target"], settings["budget"]["peak"], torch)
+                peak_count = max(peak_count, live_count)
+                count = len(model.get_xyz)
         final_loss = float(loss.detach())
-        if update == 1 or update % 100 == 0 or update == settings["fixed_updates"]:
+        metric_time = time.monotonic()
+        if update == completed + 1 or metric_time - last_metric_time >= 0.5 or update == settings["fixed_updates"]:
+            last_metric_time = metric_time
             writer.emit("progress", {"completed": update, "total": settings["fixed_updates"]})
             writer.emit("metric", {"update": update, "loss": final_loss, "appearance_reference_penalty": 0.0,
-                "appearance_gamut_penalty": 0.0, "phase": "capture_optimization", "gaussians": count, "active_sh_degree": 0})
-            writer.emit("resource", {"update": update, "gaussians": count, "peak_gaussians": count, **resources.sample(torch)})
+                "appearance_gamut_penalty": 0.0, "phase": "capture_optimization", "gaussians": count, "active_sh_degree": 0,
+                "peak_gaussians": peak_count,
+                "losses": dict(zip(components, torch.stack(tuple(components.values())).detach().cpu().tolist()))})
+            writer.emit("resource", {"update": update, "gaussians": count, "peak_gaussians": peak_count, **resources.sample(torch)})
     output = Path(document["output"]["path"])
     checkpoint = output / "checkpoints" / f"iteration_{settings['fixed_updates']}.pt"
     ply = output / "point_cloud" / f"iteration_{settings['fixed_updates']}" / "point_cloud.ply"
@@ -179,7 +248,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         "supervision_fingerprint": profile_fingerprint, "density_policy": SCENE_DENSITY_POLICY,
         "density_fingerprint": density_fingerprint, "initialization": initialization,
         "output_profile": document["output"]["profile"], "fixed_updates": settings["fixed_updates"],
-        "gaussian_count": count, "peak_gaussian_count": count, "active_sh_degree": 0,
+        "gaussian_count": count, "peak_gaussian_count": peak_count, "active_sh_degree": 0,
         "final_loss": final_loss, "resources": resource_values, "ply": str(ply), "checkpoint": str(checkpoint),
     }
     temporary = result.with_suffix(".tmp")
@@ -187,5 +256,5 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     os.replace(temporary, result)
     writer.emit("lifecycle", {"state": "artifacts_validated", "ply": str(ply), "checkpoint": str(checkpoint),
         "result": str(result), "gaussians": count})
-    return TrainingSummary(output, ply, checkpoint, result, settings["fixed_updates"], count, count,
+    return TrainingSummary(output, ply, checkpoint, result, settings["fixed_updates"], count, peak_count,
         final_loss, dataset.dataset_sha256, profile_fingerprint, density_fingerprint, resource_values)

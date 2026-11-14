@@ -10,5 +10,25 @@
     "type": {"enum": ["lifecycle", "progress", "metric", "density", "resource", "warning", "failure", "terminal"]},
     "timestamp_utc": {"type": "string", "format": "date-time"},
     "payload": {"type": "object"}
-  }
+  },
+  "allOf": [{
+    "if": {"properties": {"type": {"const": "metric"}}},
+    "then": {"properties": {"payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["update", "loss", "appearance_reference_penalty", "appearance_gamut_penalty", "phase", "gaussians", "active_sh_degree"],
+      "properties": {
+        "update": {"type": "integer", "minimum": 1},
+        "loss": {"type": "number", "minimum": 0},
+        "appearance_reference_penalty": {"type": "number", "minimum": 0},
+        "appearance_gamut_penalty": {"type": "number", "minimum": 0},
+        "phase": {"type": "string", "minLength": 1},
+        "gaussians": {"type": "integer", "minimum": 1},
+        "active_sh_degree": {"type": "integer", "minimum": 0},
+        "peak_gaussians": {"type": "integer", "minimum": 1},
+        "losses": {"type": "object", "minProperties": 1, "propertyNames": {"minLength": 1}, "additionalProperties": {"type": "number"}}
+      },
+      "dependentRequired": {"losses": ["peak_gaussians"], "peak_gaussians": ["losses"]}
+    }}}
+  }]
 }
