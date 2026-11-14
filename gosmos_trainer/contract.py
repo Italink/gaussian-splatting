@@ -5,15 +5,15 @@ from decimal import Decimal, InvalidOperation
 from pathlib import PurePath
 from typing import Any
 
-REQUEST_SCHEMA = "gosmos-trainer-request/v1"
-CAPABILITIES_SCHEMA = "gosmos-trainer-capabilities/v1"
+REQUEST_SCHEMA = "gosmos-trainer-request/v2"
+CAPABILITIES_SCHEMA = "gosmos-trainer-capabilities/v2"
 EVENT_SCHEMA = "gosmos-trainer-event/v1"
 FINGERPRINT_SCHEMA = "gosmos-trainer-fingerprint/v1"
-CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v1"
+CHECKPOINT_SCHEMA = "gosmos-trainer-checkpoint/v2"
 OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
 BASECOLOR_SH_DEGREE = 0
 DATASET_SCHEMA = "gosmos-model-to-gs/v2"
-SCENE_DATASET_SCHEMA = "gosmos-scene-capture/v1"
+SCENE_DATASET_SCHEMA = "gosmos-scene-capture/v2"
 SCENE_SUPERVISION_PROFILE = "gosmos-capture-supervision/v1"
 SCENE_DENSITY_POLICY = "gosmos-capture-density/v1"
 ALL_TRAIN_VIEW_SPLIT_POLICY = "all_train"
@@ -249,7 +249,11 @@ def validate_request(
     _require_sha256(fingerprint, "capability_sha256")
     _require_sha256(fingerprint, "license_sha256")
     dataset = _require_mapping(document, "dataset")
-    _require_exact_fields(dataset, {"schema", "path"}, "dataset")
+    dataset_fields = {"schema", "path"}
+    if dataset.get("schema") == SCENE_DATASET_SCHEMA:
+        dataset_fields.add("capture_plan_identity")
+        _require_string(dataset, "capture_plan_identity")
+    _require_exact_fields(dataset, dataset_fields, "dataset")
     dataset_schema = _require_string(dataset, "schema")
     if not _is_nonempty_path(_require_string(dataset, "path")):
         raise ContractError("invalid_field", "dataset.path must not be empty")

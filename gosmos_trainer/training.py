@@ -686,51 +686,28 @@ class _TrainingTargetCache:
                 )
             else:
                 gpu_budget_bytes = 0
+        self.decoded_bytes = sum(
+            dataset.cameras[index].width * dataset.cameras[index].height * 8 * 4
+            for index in camera_indices
+        )
         self._packed_targets = None
-        if self._device.type == "cuda" and hasattr(dataset, "load_packed_view"):
-            first_packed = dataset.load_packed_view(camera_indices[0])
-            logical_bytes = (
-                int(first_packed.coverage.size)
-                * 8
-                * torch.tensor([], dtype=torch.float32).element_size()
-                * len(camera_indices)
-            )
-            if logical_bytes > gpu_budget_bytes:
-                self.decoded_bytes = logical_bytes
-                self._source_views = None
-                self._view_metadata = {}
-                self._targets = None
-                self._packed_targets = {}
-                self._view_metadata[camera_indices[0]] = (
-                    first_packed.record,
-                    first_packed.camera,
-                )
-                packed_target = self._pack_view(
-                    first_packed, torch
-                )
-                packed_bytes = self._packed_target_bytes(packed_target)
-                self.resident_bytes = packed_bytes * len(camera_indices)
-                self._packed_targets[camera_indices[0]] = packed_target
-                del first_packed
-                for index in camera_indices[1:]:
-                    view = dataset.load_packed_view(index)
-                    self._view_metadata[index] = (view.record, view.camera)
-                    self._packed_targets[index] = self._pack_view(view, torch)
-                self.strategy = "cpu_packed"
-                self.retained_source_view_count = 0
-                return
+        if self._device.type == "cuda" and hasattr(dataset, "load_packed_view") and self.decoded_bytes > gpu_budget_bytes:
+            self._source_views = None
+            self._view_metadata = {}
+            self._targets = None
+            self._packed_targets = {}
+            self.resident_bytes = 0
+            for index in camera_indices:
+                view = dataset.load_packed_view(index)
+                self._view_metadata[index] = (view.record, view.camera)
+                target = self._pack_view(view, torch)
+                self._packed_targets[index] = target
+                self.resident_bytes += self._packed_target_bytes(target)
+            self.strategy = "cpu_packed"
+            self.retained_source_view_count = 0
+            return
         first_index = camera_indices[0]
         first_view = dataset.load_view(first_index)
-        first_bytes = sum(
-            int(value.nbytes)
-            for value in (
-                first_view.premultiplied_color,
-                first_view.coverage,
-                first_view.premultiplied_inverse_depth,
-                first_view.premultiplied_normal,
-            )
-        )
-        self.decoded_bytes = first_bytes * len(camera_indices)
         self.resident_bytes = self.decoded_bytes
         use_gpu = (
             self._device.type == "cuda"
@@ -1815,6 +1792,7 @@ def _compatibility(
     return {
         "schema": CHECKPOINT_SCHEMA,
         "dataset_sha256": dataset.dataset_sha256,
+        "capture_plan_identity": getattr(dataset, "capture_plan_identity", ""),
         "trainer_fingerprint": document["trainer_fingerprint"],
         "supervision_fingerprint": profile_fingerprint,
         "density_fingerprint": density_fingerprint,

@@ -26,6 +26,7 @@ except (ImportError, OSError):
 class _Dataset:
     def __init__(self):
         self.load_count = 0
+        self.cameras = tuple(SimpleNamespace(width=3, height=2) for _ in range(2))
 
     def load_view(self, camera_index: int):
         self.load_count += 1
@@ -48,6 +49,7 @@ class _Dataset:
 class _PackedDataset:
     def __init__(self):
         self.load_count = 0
+        self.cameras = tuple(SimpleNamespace(width=3, height=2) for _ in range(2))
 
     def load_packed_view(self, camera_index: int):
         self.load_count += 1

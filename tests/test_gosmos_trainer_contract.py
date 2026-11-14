@@ -78,7 +78,7 @@ class TrainerRequestTests(unittest.TestCase):
         document = make_request()
         validate_request(document, make_capabilities())
         self.assertEqual(
-            "2D6809C818C504EA5953A9321D96A5809E30B82864DEA7CE82E3BF44AC48A424",
+            "E9A4FFD059A326FB041EB6E8DE8E797CABC7C5EB9CA46902B2C182A93B5500A9",
             document["request_sha256"],
         )
         self.assertEqual(
@@ -102,7 +102,7 @@ class TrainerRequestTests(unittest.TestCase):
 
     def test_version_and_hash_shape_are_required(self) -> None:
         document = make_request()
-        document["schema"] = "gosmos-trainer-request/v2"
+        document["schema"] = "gosmos-trainer-request/v1"
         document["request_sha256"] = request_sha256(document)
         with self.assertRaises(ContractError) as raised:
             validate_request(document)

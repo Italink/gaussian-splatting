@@ -18,7 +18,7 @@ from .training import (
     _write_ply, validate_standard_ply,
 )
 
-CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v1"
+CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v2"
 SUPERVISION = {
     "schema": SCENE_SUPERVISION_PROFILE,
     "rgb_weight": 1.0, "coverage_weight": 0.5,
@@ -197,9 +197,11 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         "gaussians": count, "profile_fingerprint": profile_fingerprint, "density_fingerprint": density_fingerprint})
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
     pipeline = _pipeline_arguments()
+    view_updates = {index: 0 for index in train_indices}
     last_metric_time = time.monotonic()
     for update in range(completed + 1, settings["fixed_updates"] + 1):
         camera_index = train_indices[random.randrange(len(train_indices))]
+        view_updates[camera_index] += 1
         model.update_learning_rate(update)
         rendered = render(cameras[camera_index], model, pipeline, background, geometry_moments=True)
         loss, components = capture_loss_components(rendered, targets.get(camera_index), torch)
@@ -244,6 +246,12 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     result_document = {
         "schema": TRAINER_RESULT_SCHEMA, "status": "succeeded", "job_id": document["job_id"],
         "request_sha256": document["request_sha256"], "dataset_sha256": dataset.dataset_sha256,
+        "capture_plan_identity": dataset.capture_plan_identity,
+        "camera_usage": [{"index": index, "width": dataset.cameras[index].width,
+                          "height": dataset.cameras[index].height, "updates": updates}
+                         for index, updates in view_updates.items()],
+        "target_cache": {"strategy": targets.strategy, "decoded_bytes": targets.decoded_bytes,
+                         "resident_bytes": targets.resident_bytes},
         "trainer_fingerprint": document["trainer_fingerprint"], "supervision_profile": SCENE_SUPERVISION_PROFILE,
         "supervision_fingerprint": profile_fingerprint, "density_policy": SCENE_DENSITY_POLICY,
         "density_fingerprint": density_fingerprint, "initialization": initialization,

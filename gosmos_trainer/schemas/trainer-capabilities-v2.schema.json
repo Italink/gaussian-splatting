@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "gosmos-trainer-capabilities/v1",
+  "$id": "gosmos-trainer-capabilities/v2",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "capability_sha256", "source", "environment", "contracts", "features", "license", "ready"],
   "properties": {
-    "schema": {"const": "gosmos-trainer-capabilities/v1"},
+    "schema": {"const": "gosmos-trainer-capabilities/v2"},
     "capability_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
     "source": {
       "type": "object",

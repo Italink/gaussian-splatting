@@ -136,7 +136,7 @@ def build_capabilities(
     }
     contracts = {
         "requests": [REQUEST_SCHEMA],
-        "datasets": [DATASET_SCHEMA, "gosmos-scene-capture/v1"],
+        "datasets": [DATASET_SCHEMA, "gosmos-scene-capture/v2"],
         "rasterizers": [RASTERIZER_CONTRACT],
         "supervision_profiles": list(SUPERVISION_PROFILES),
         "density_policies": list(DENSITY_POLICIES),
@@ -146,6 +146,7 @@ def build_capabilities(
         "seed_sets": [SEED_SET_SCHEMA],
     }
     features = [
+        "per_view_centered_pinhole_v1",
         "canonical_request_hash",
         "checkpoint_compatibility",
         "structured_events",

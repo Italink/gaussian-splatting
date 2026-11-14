@@ -25,6 +25,21 @@ def scene_dataset(tmp_path: Path) -> Path:
     (root / "surface.ply").unlink()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     manifest["schema"] = SCENE_DATASET_SCHEMA
+    manifest["capture_plan_identity"] = "controlled-plan-fixture"
+    cameras = json.loads((root / "cameras.json").read_text(encoding="utf-8"))
+    model = {key: cameras.pop(key) for key in ("width", "height", "fx", "fy", "cx", "cy")}
+    cameras["schema"] = "gosmos-capture-cameras/v2"
+    cameras["capture_plan_identity"] = manifest["capture_plan_identity"]
+    for camera in cameras["cameras"]:
+        camera.update(model)
+    (root / "cameras.json").write_text(json.dumps(cameras), encoding="utf-8")
+    manifest["capture_pixel_count"] = manifest.pop("width") * manifest.pop("height") * len(cameras["cameras"])
+    for item in manifest["files"]:
+        if item["path"] == "cameras.json":
+            payload = (root / "cameras.json").read_bytes()
+            item["sha256"] = hashlib.sha256(payload).hexdigest().upper()
+            item["bytes"] = len(payload)
+            manifest["camera_sha256"] = item["sha256"]
     manifest["files"] = [item for item in manifest["files"] if item["path"] != "surface.ply"]
     views = load_dataset(DATASET_FIXTURE).views
     hashes = {item["path"]: item["sha256"] for item in manifest["files"]}
@@ -86,6 +101,7 @@ class SceneCaptureContractTests(unittest.TestCase):
     def test_request_requires_matching_scene_supervision(self):
         document = make_request(Path("scene"))
         document["dataset"]["schema"] = SCENE_DATASET_SCHEMA
+        document["dataset"]["capture_plan_identity"] = "controlled-plan-fixture"
         document["training"]["supervision_profile"] = SCENE_SUPERVISION_PROFILE
         document["training"]["density_policy"] = SCENE_DENSITY_POLICY
         document["request_sha256"] = request_sha256(document)

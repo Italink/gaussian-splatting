@@ -47,6 +47,9 @@ def run_request(path: Path, writer: EventWriter | None = None) -> int:
             view_split_policy=view_split_policy,
             cache_packed_splits=frozenset({"train"}),
         )
+        if dataset.capture_plan_identity and document["dataset"].get("capture_plan_identity") != dataset.capture_plan_identity:
+            raise ContractError("capture_plan_mismatch", "Request and Dataset Capture Plan identities differ")
+
     except ContractError as error:
         event_writer.emit(
             "failure",

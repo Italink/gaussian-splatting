@@ -193,6 +193,7 @@ class GosmosDataset:
         default=None, repr=False, compare=False
     )
     schema: str = DATASET_SCHEMA
+    capture_plan_identity: str = ""
 
     def load_view(self, camera_index: int) -> ViewTargets:
         if not 0 <= camera_index < len(self.views):
@@ -201,7 +202,7 @@ class GosmosDataset:
         if record.camera_index != camera_index:
             raise RuntimeError("Dataset view ordering invariant failed")
         return _decode_view(
-            self.root, record, self.cameras[camera_index], self.width, self.height
+            self.root, record, self.cameras[camera_index], self.cameras[camera_index].width, self.cameras[camera_index].height
         )
 
     def load_packed_view(self, camera_index: int) -> PackedViewTargets:
@@ -218,8 +219,8 @@ class GosmosDataset:
             self.root,
             record,
             self.cameras[camera_index],
-            self.width,
-            self.height,
+            self.cameras[camera_index].width,
+            self.cameras[camera_index].height,
             validate=False,
         )
 
@@ -541,7 +542,7 @@ def _load_transform(root: Path) -> CoordinateTransform:
     return CoordinateTransform(matrix)
 
 
-def _load_cameras(root: Path, width: int, height: int) -> tuple[Camera, ...]:
+def _load_cameras(root: Path, width: int, height: int, plan_identity: str = "") -> tuple[Camera, ...]:
     value = _load_json(root / "cameras.json", "exact cameras")
     expected_fields = {
         "schema",
@@ -556,10 +557,16 @@ def _load_cameras(root: Path, width: int, height: int) -> tuple[Camera, ...]:
         "image_origin",
         "cameras",
     }
+    per_view = bool(plan_identity)
+    if per_view:
+        expected_fields -= {"width", "height", "fx", "fy", "cx", "cy"}
+        expected_fields.add("capture_plan_identity")
+        if value.get("capture_plan_identity") != plan_identity:
+            _fail("dataset_coordinate_invalid", "Camera Plan identity does not match the manifest")
     _exact_fields(value, expected_fields, "cameras")
-    if value.get("schema") != CAMERA_SCHEMA or value.get("model") != "PINHOLE":
+    if value.get("schema") != ("gosmos-capture-cameras/v2" if per_view else CAMERA_SCHEMA) or value.get("model") != "PINHOLE":
         _fail("dataset_unsupported_version", "Unsupported exact camera contract")
-    if (
+    if not per_view and (
         _integer(value, "width", 1, "cameras") != width
         or _integer(value, "height", 1, "cameras") != height
     ):
@@ -571,10 +578,11 @@ def _load_cameras(root: Path, width: int, height: int) -> tuple[Camera, ...]:
         or value.get("image_origin") != "top-left"
     ):
         _fail("dataset_coordinate_invalid", "Camera pixel convention is invalid")
-    fx = _number(value, "fx", "cameras", positive=True)
-    fy = _number(value, "fy", "cameras", positive=True)
-    cx = _number(value, "cx", "cameras")
-    cy = _number(value, "cy", "cameras")
+    if not per_view:
+        fx = _number(value, "fx", "cameras", positive=True)
+        fy = _number(value, "fy", "cameras", positive=True)
+        cx = _number(value, "cx", "cameras")
+        cy = _number(value, "cy", "cameras")
     camera_values = value.get("cameras")
     if not isinstance(camera_values, list) or not camera_values:
         _fail("dataset_invalid", "cameras.cameras must be a non-empty array")
@@ -588,10 +596,21 @@ def _load_cameras(root: Path, width: int, height: int) -> tuple[Camera, ...]:
         "translation",
         "quaternion_wxyz",
     }
+    if per_view:
+        camera_fields |= {"width", "height", "fx", "fy", "cx", "cy"}
     for expected_index, camera_value in enumerate(camera_values):
         if not isinstance(camera_value, dict):
             _fail("dataset_invalid", "Camera record must be an object")
         _exact_fields(camera_value, camera_fields, f"camera[{expected_index}]")
+        if per_view:
+            width = _integer(camera_value, "width", 1, "camera")
+            height = _integer(camera_value, "height", 1, "camera")
+            fx = _number(camera_value, "fx", "camera", positive=True)
+            fy = _number(camera_value, "fy", "camera", positive=True)
+            cx = _number(camera_value, "cx", "camera")
+            cy = _number(camera_value, "cy", "camera")
+            if max(width, height) > 2048 or not math.isclose(fx, fy, rel_tol=1e-10) or cx != width * 0.5 or cy != height * 0.5:
+                _fail("dataset_coordinate_invalid", "Capture cameras require centered square-pixel PINHOLE models within 2048")
         if (
             _integer(camera_value, "index", 0, f"camera[{expected_index}]")
             != expected_index
@@ -1043,7 +1062,7 @@ def _dataset_hash_surface(
         f"source:{manifest['source_sha256']}\n"
         f"camera:{manifest['camera_sha256']}\n"
         f"material:{manifest['material_sha256']}\n"
-        f"size:{manifest['width']}x{manifest['height']}\n"
+        f"size:{manifest.get('width', 0)}x{manifest.get('height', 0)}\n"
         f"aa:{manifest['aa_sample_grid']}\n"
         f"color:{COLOR_ENCODING}\n"
         f"coverage:{COVERAGE_ENCODING}\n"
@@ -1081,16 +1100,19 @@ def load_dataset(
             f"Dataset commit manifest does not exist: {root / 'manifest.json'}",
         )
     manifest = _load_json(root / "manifest.json", "Dataset manifest")
-    _exact_fields(manifest, _MANIFEST_FIELDS, "manifest")
+    scene_capture = expected_schema == SCENE_DATASET_SCHEMA
+    fields = (_MANIFEST_FIELDS - {"width", "height"}) | {"capture_plan_identity", "capture_pixel_count"} if scene_capture else _MANIFEST_FIELDS
     if manifest.get("schema") != expected_schema or expected_schema not in {DATASET_SCHEMA, SCENE_DATASET_SCHEMA}:
         _fail(
             "dataset_unsupported_version",
             f"Unsupported Dataset schema: {manifest.get('schema')}",
         )
+    _exact_fields(manifest, fields, "manifest")
     if manifest.get("status") != "complete":
         _fail("dataset_incomplete", "Dataset manifest is not a complete commit marker")
-    width = _integer(manifest, "width", 1, "manifest")
-    height = _integer(manifest, "height", 1, "manifest")
+    width = 0 if scene_capture else _integer(manifest, "width", 1, "manifest")
+    height = 0 if scene_capture else _integer(manifest, "height", 1, "manifest")
+    plan_identity = _string(manifest, "capture_plan_identity", "manifest") if scene_capture else ""
     aa_sample_grid = _integer(manifest, "aa_sample_grid", 1, "manifest")
     samples_per_pixel = _integer(manifest, "samples_per_pixel", 1, "manifest")
     if samples_per_pixel != aa_sample_grid * aa_sample_grid:
@@ -1245,7 +1267,9 @@ def load_dataset(
         _fail("dataset_hash_mismatch", "Dataset metadata hash mismatch")
 
     transform = _load_transform(root)
-    cameras = _load_cameras(root, width, height)
+    cameras = _load_cameras(root, width, height, plan_identity)
+    if scene_capture and _integer(manifest, "capture_pixel_count", 1, "manifest") != sum(camera.width * camera.height for camera in cameras):
+        _fail("dataset_invalid", "Capture Pixel Count does not match per-view dimensions")
     if len(cameras) != len(view_tuple):
         _fail("dataset_coordinate_invalid", "Camera and view counts differ")
     materials = _load_materials(root, allow_captured=expected_schema == SCENE_DATASET_SCHEMA)
@@ -1272,8 +1296,8 @@ def load_dataset(
             root,
             view_tuple[camera_index],
             cameras[camera_index],
-            width,
-            height,
+            cameras[camera_index].width,
+            cameras[camera_index].height,
             validate=True,
         )
 
@@ -1301,5 +1325,6 @@ def load_dataset(
         candidates,
         packed_cache or None,
         expected_schema,
+        plan_identity,
     )
     return dataset
