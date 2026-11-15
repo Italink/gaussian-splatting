@@ -28,6 +28,11 @@ class TrainingTelemetryTests(unittest.TestCase):
         self.assertNotIn("depth", missing)
         self.assertNotIn("normal", missing)
 
+        target.coverage[0, 0, 0] = 0.0
+        loss, components = capture_loss_components(rendered, target, torch)
+        self.assertIn("free_space", components)
+        self.assertTrue(torch.equal(loss, sum(components.values())))
+
     def test_metric_stream_carries_counts_and_weighted_components(self):
         metric = {"update": 100, "loss": 0.15, "appearance_reference_penalty": 0,
             "appearance_gamut_penalty": 0, "phase": "capture_optimization", "gaussians": 12000,

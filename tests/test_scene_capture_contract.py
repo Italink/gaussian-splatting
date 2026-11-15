@@ -51,6 +51,24 @@ def scene_dataset(tmp_path: Path) -> Path:
 
 
 class SceneCaptureContractTests(unittest.TestCase):
+    def test_correct_foreground_does_not_dilute_a_black_free_space_violation(self):
+        import torch
+        from gosmos_trainer.scene_training import capture_loss
+
+        losses = []
+        for size in (2, 20):
+            coverage = torch.ones(1, size, size)
+            coverage[0, 0, 0] = 0.0
+            target = SimpleNamespace(color=torch.zeros(3, size, size), coverage=coverage,
+                inverse_depth=torch.zeros(1, size, size), normal=torch.zeros(3, size, size))
+            alpha = coverage.clone()
+            alpha[0, 0, 0] = 0.5
+            rendered = {"render": target.color.clone(), "alpha": alpha,
+                "inverse_depth_moment": target.inverse_depth.clone(), "normal_moment": target.normal.clone()}
+            losses.append(float(capture_loss(rendered, target, torch)))
+        self.assertGreaterEqual(losses[1], losses[0] * 0.5,
+            "Adding correctly fitted black foreground must not suppress the same free-space violation")
+
     def test_missing_geometry_does_not_add_depth_or_normal_loss(self):
         import torch
         from gosmos_trainer.scene_training import capture_loss

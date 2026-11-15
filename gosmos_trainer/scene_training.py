@@ -22,6 +22,9 @@ CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v2"
 SUPERVISION = {
     "schema": SCENE_SUPERVISION_PROFILE,
     "rgb_weight": 1.0, "coverage_weight": 0.5,
+    "free_space_weight": 8.0,
+    "camera_sampling": "all-observations-then-same-pose-detail/v1",
+    "detail_refinement_start_fraction": 0.75,
     "depth_weight": 0.1, "normal_weight": 0.05,
     "missing_geometry": "zero-moment-masked",
 }
@@ -33,6 +36,19 @@ DENSITY = {
     "maximum_round_growth_fraction": 0.25,
     "allocation_end_fraction": 0.8,
 }
+
+
+def _detail_refinement_indices(dataset: Any, train_indices: tuple[int, ...]) -> tuple[int, ...]:
+    models = {index: (camera.fx / camera.width, camera.fy / camera.height,
+        camera.cx / camera.width, camera.cy / camera.height)
+        for index in train_indices for camera in (dataset.cameras[index],)}
+    return tuple(index for index in train_indices if not any(
+        other != index
+        and dataset.cameras[other].width * dataset.cameras[other].height > dataset.cameras[index].width * dataset.cameras[index].height
+        and np.array_equal(dataset.cameras[other].center_training_meters, dataset.cameras[index].center_training_meters)
+        and np.array_equal(dataset.cameras[other].rotation_rows, dataset.cameras[index].rotation_rows)
+        and np.allclose(models[other], models[index], rtol=1.0e-9, atol=1.0e-12)
+        for other in train_indices))
 
 
 def capture_loss_components(rendered: dict[str, Any], target: Any, torch: Any) -> tuple[Any, dict[str, Any]]:
@@ -56,6 +72,10 @@ def capture_loss_components(rendered: dict[str, Any], target: Any, torch: Any) -
     }
     loss = components["rgb"] + components["ssim"]
     loss = loss + components["coverage"]
+    free_space = target.coverage == 0.0
+    if free_space.any():
+        components["free_space"] = SUPERVISION["free_space_weight"] * rendered["alpha"][free_space].mean()
+        loss = loss + components["free_space"]
     depth_mask = target.inverse_depth > 0.0
     if depth_mask.any():
         relative = (rendered["inverse_depth_moment"] - target.inverse_depth).abs() / target.inverse_depth.clamp_min(1.0e-6)
@@ -167,6 +187,8 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     extent = max(float(np.linalg.norm(np.ptp(positions, axis=0))), 0.01)
     cameras = _build_render_cameras(dataset, extent, torch)
     train_indices = tuple(view.camera_index for view in dataset.views_for_split("train"))
+    refinement_indices = _detail_refinement_indices(dataset, train_indices)
+    refinement_start_update = math.floor(settings["fixed_updates"] * SUPERVISION["detail_refinement_start_fraction"]) + 1
     targets = _TrainingTargetCache(dataset, train_indices, torch, "cuda")
     model = GaussianModel(0)
     model.create_from_pcd(BasicPointCloud(positions, pool.colors[indices], pool.normals[indices]), cameras, extent)
@@ -198,10 +220,15 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
     pipeline = _pipeline_arguments()
     view_updates = {index: 0 for index in train_indices}
+    refinement_updates = {index: 0 for index in train_indices}
     last_metric_time = time.monotonic()
     for update in range(completed + 1, settings["fixed_updates"] + 1):
-        camera_index = train_indices[random.randrange(len(train_indices))]
+        refining = update >= refinement_start_update
+        active_indices = refinement_indices if refining else train_indices
+        camera_index = active_indices[random.randrange(len(active_indices))]
         view_updates[camera_index] += 1
+        if refining:
+            refinement_updates[camera_index] += 1
         model.update_learning_rate(update)
         rendered = render(cameras[camera_index], model, pipeline, background, geometry_moments=True)
         loss, components = capture_loss_components(rendered, targets.get(camera_index), torch)
@@ -248,8 +275,12 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         "request_sha256": document["request_sha256"], "dataset_sha256": dataset.dataset_sha256,
         "capture_plan_identity": dataset.capture_plan_identity,
         "camera_usage": [{"index": index, "width": dataset.cameras[index].width,
-                          "height": dataset.cameras[index].height, "updates": updates}
+                          "height": dataset.cameras[index].height, "updates": updates,
+                          "refinement_updates": refinement_updates[index]}
                          for index, updates in view_updates.items()],
+        "camera_sampling": {"policy": SUPERVISION["camera_sampling"],
+                            "refinement_start_update": refinement_start_update,
+                            "refinement_camera_indices": list(refinement_indices)},
         "target_cache": {"strategy": targets.strategy, "decoded_bytes": targets.decoded_bytes,
                          "resident_bytes": targets.resident_bytes},
         "trainer_fingerprint": document["trainer_fingerprint"], "supervision_profile": SCENE_SUPERVISION_PROFILE,
