@@ -51,6 +51,21 @@ def scene_dataset(tmp_path: Path) -> Path:
 
 
 class SceneCaptureContractTests(unittest.TestCase):
+    def test_hdr_constant_regions_keep_ssim_bounded_and_gradients_finite(self):
+        import torch
+        from gosmos_trainer.scene_training import capture_loss_components
+        target = SimpleNamespace(color=torch.full((3, 8, 8), 10000.0), coverage=torch.ones(1, 8, 8),
+                                 inverse_depth=torch.zeros(1, 8, 8), normal=torch.zeros(3, 8, 8))
+        for value in (9900.0, 10000.0):
+            estimate = torch.full((3, 8, 8), value, requires_grad=True)
+            loss, parts = capture_loss_components({"render": estimate, "alpha": target.coverage}, target, torch)
+            self.assertGreaterEqual(float(parts["ssim"]), 0.0)
+            self.assertLessEqual(float(parts["ssim"]), 0.4)
+            if value == 10000.0:
+                self.assertEqual(float(loss), 0.0)
+            loss.backward()
+            self.assertTrue(torch.isfinite(estimate.grad).all())
+
     def test_correct_foreground_does_not_dilute_a_black_free_space_violation(self):
         import torch
         from gosmos_trainer.scene_training import capture_loss

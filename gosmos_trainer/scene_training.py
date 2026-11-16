@@ -27,6 +27,7 @@ SUPERVISION = {
     "detail_refinement_start_fraction": 0.75,
     "depth_weight": 0.1, "normal_weight": 0.05,
     "missing_geometry": "zero-moment-masked",
+    "structural_similarity": "nonnegative-variance-cauchy-bounded-ssim/v1",
 }
 DENSITY = {
     "schema": SCENE_DENSITY_POLICY,
@@ -59,15 +60,19 @@ def capture_loss_components(rendered: dict[str, Any], target: Any, torch: Any) -
     pool = torch.nn.functional.avg_pool2d
     mean_source = pool(source, 3, 1, 1, count_include_pad=False)
     mean_estimate = pool(estimate, 3, 1, 1, count_include_pad=False)
-    variance_source = pool(source.square(), 3, 1, 1, count_include_pad=False) - mean_source.square()
-    variance_estimate = pool(estimate.square(), 3, 1, 1, count_include_pad=False) - mean_estimate.square()
+    variance_source = (pool(source.square(), 3, 1, 1, count_include_pad=False) - mean_source.square()).clamp_min(0.0)
+    variance_estimate = (pool(estimate.square(), 3, 1, 1, count_include_pad=False) - mean_estimate.square()).clamp_min(0.0)
     covariance = pool(source * estimate, 3, 1, 1, count_include_pad=False) - mean_source * mean_estimate
+    variance_product = variance_source * variance_estimate
+    covariance_limit = torch.where(variance_product > 0.0, variance_product.clamp_min(1.0e-12).sqrt(),
+                                   torch.zeros_like(variance_product))
+    covariance = torch.minimum(torch.maximum(covariance, -covariance_limit), covariance_limit)
     ssim = ((2.0 * mean_source * mean_estimate + 0.01**2) * (2.0 * covariance + 0.03**2)) / (
         (mean_source.square() + mean_estimate.square() + 0.01**2)
         * (variance_source + variance_estimate + 0.03**2)).clamp_min(1.0e-12)
     components = {
         "rgb": 0.8 * (0.75 * foreground_l1 + 0.25 * difference.mean()),
-        "ssim": 0.2 * (1.0 - ssim).mean(),
+        "ssim": 0.2 * (1.0 - ssim.clamp(-1.0, 1.0)).mean(),
         "coverage": SUPERVISION["coverage_weight"] * (rendered["alpha"] - target.coverage).abs().mean(),
     }
     loss = components["rgb"] + components["ssim"]
