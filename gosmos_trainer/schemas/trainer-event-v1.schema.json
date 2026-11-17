@@ -26,9 +26,14 @@
         "gaussians": {"type": "integer", "minimum": 1},
         "active_sh_degree": {"type": "integer", "minimum": 0},
         "peak_gaussians": {"type": "integer", "minimum": 1},
+        "camera_index": {"type": "integer", "minimum": 0},
+        "loss_ema": {"type": "number", "minimum": 0},
+        "ema_old_weight": {"type": "number", "minimum": 0, "maximum": 1},
         "losses": {"type": "object", "minProperties": 1, "propertyNames": {"minLength": 1}, "additionalProperties": {"type": "number"}}
       },
-      "dependentRequired": {"losses": ["peak_gaussians"], "peak_gaussians": ["losses"]}
+      "dependentRequired": {"losses": ["peak_gaussians"], "peak_gaussians": ["losses"],
+        "camera_index": ["loss_ema", "ema_old_weight"], "loss_ema": ["camera_index", "ema_old_weight"],
+        "ema_old_weight": ["camera_index", "loss_ema"]}
     }}}
   }]
 }

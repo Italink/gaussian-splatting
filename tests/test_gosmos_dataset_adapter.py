@@ -54,7 +54,7 @@ def make_capabilities() -> dict:
             "requests": [REQUEST_SCHEMA],
             "datasets": [DATASET_SCHEMA],
             "supervision_profiles": ["gosmos-exact-geometry/draft-1"],
-            "density_policies": ["gosmos-source-aware-density/draft-1", "gosmos-capture-density/v1"],
+            "density_policies": ["gosmos-source-aware-density/draft-1", "gosmos-capture-density/v2"],
             "output_profiles": [OUTPUT_PROFILE],
             "checkpoints": [CHECKPOINT_SCHEMA],
         },
@@ -370,6 +370,7 @@ class DatasetAdapterTests(unittest.TestCase):
                 "smoke_ok": True,
                 "rasterizer_contract": RASTERIZER_CONTRACT,
                 "rasterizer_contract_ok": True,
+                "masked_contribution_contract_ok": True,
             },
         )
         incomplete_environment = build_capabilities(
@@ -387,12 +388,12 @@ class DatasetAdapterTests(unittest.TestCase):
             [
                 "gosmos-exact-geometry/draft-1",
                 "gosmos-rgb-only-controlled/draft-1",
-                "gosmos-capture-supervision/v1",
+                "gosmos-capture-supervision/v2",
             ],
             capabilities["contracts"]["supervision_profiles"],
         )
         self.assertEqual(
-            ["gosmos-source-aware-density/draft-1", "gosmos-capture-density/v1"],
+            ["gosmos-source-aware-density/draft-1", "gosmos-capture-density/v2"],
             capabilities["contracts"]["density_policies"],
         )
         self.assertEqual(

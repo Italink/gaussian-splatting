@@ -51,6 +51,49 @@ def scene_dataset(tmp_path: Path) -> Path:
 
 
 class SceneCaptureContractTests(unittest.TestCase):
+    def test_fixed_display_adapter_preserves_black_coverage_and_native_hdr(self):
+        import torch
+        from gosmos_trainer.capture_color import capture_color_target
+        from gosmos_trainer.contract import CAPTURE_DISPLAY_ADAPTER
+        from gosmos_trainer.supervision import TargetMoments
+        target = TargetMoments(color=torch.tensor([[[64., 32., 0.]], [[0., 0., 0.]], [[64., 32., 0.]]]),
+            coverage=torch.tensor([[[1., .5, 0.]]]), inverse_depth=torch.ones(1, 1, 3), normal=torch.ones(3, 1, 3))
+        native = capture_color_target(target, None, torch)
+        display = capture_color_target(target, CAPTURE_DISPLAY_ADAPTER, torch)
+        self.assertTrue(torch.equal(native.color, target.color))
+        self.assertTrue(torch.allclose(display.color,
+            torch.tensor([[[1., .5, 0.]], [[0., 0., 0.]], [[1., .5, 0.]]]), atol=1e-6))
+        for name in ('coverage', 'inverse_depth', 'normal'):
+            self.assertTrue(torch.equal(getattr(target, name), getattr(display, name)))
+
+    def test_valid_single_surface_penalizes_ray_spread_but_missing_depth_does_not(self):
+        import torch
+        from gosmos_trainer.scene_training import capture_loss_components
+        target = SimpleNamespace(color=torch.zeros(3, 8, 8), coverage=torch.ones(1, 8, 8),
+            inverse_depth=torch.ones(1, 8, 8), normal=torch.zeros(3, 8, 8))
+        second = torch.full((1, 8, 8), 2., requires_grad=True)
+        rendered = dict(render=target.color, alpha=target.coverage,
+            inverse_depth_moment=target.inverse_depth, normal_moment=target.normal,
+            inverse_depth_second_moment=second)
+        loss, parts = capture_loss_components(rendered, target, torch)
+        self.assertGreater(float(loss), 0, 'Matching the mean depth must not conceal unsupported ray spread')
+        loss.backward()
+        self.assertGreater(float(second.grad.sum()), 0)
+        target.inverse_depth.zero_()
+        missing, _ = capture_loss_components(rendered, target, torch)
+        self.assertEqual(float(missing), 0)
+
+    def test_partial_coverage_depth_moment_does_not_divide_by_tiny_coverage(self):
+        import torch
+        from gosmos_trainer.scene_training import capture_loss_components
+        target = SimpleNamespace(color=torch.zeros(3, 2, 2), coverage=torch.full((1, 2, 2), .01),
+            inverse_depth=torch.full((1, 2, 2), .005), normal=torch.zeros(3, 2, 2))
+        rendered = dict(render=target.color, alpha=target.coverage,
+            inverse_depth_moment=torch.full((1, 2, 2), .01), normal_moment=target.normal)
+        _, parts = capture_loss_components(rendered, target, torch)
+        self.assertLessEqual(float(parts['depth']), .002,
+            'AA depth moments must be normalized by conditional depth, not amplified by inverse coverage')
+
     def test_hdr_constant_regions_keep_ssim_bounded_and_gradients_finite(self):
         import torch
         from gosmos_trainer.scene_training import capture_loss_components
@@ -143,3 +186,37 @@ class SceneCaptureContractTests(unittest.TestCase):
         document["request_sha256"] = request_sha256(document)
         with self.assertRaises(ContractError):
             validate_request(document)
+
+    def test_legacy_scene_policy_request_is_explicitly_rejected(self):
+        document = make_request(Path('scene'))
+        document['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+        document['training'].update(supervision_profile='gosmos-capture-supervision/v1',
+            density_policy='gosmos-capture-density/v1')
+        document['request_sha256'] = request_sha256(document)
+        with self.assertRaises(ContractError):
+            validate_request(document)
+
+    def test_fixed_display_adapter_is_explicit_and_scene_only(self):
+        document = make_request(Path('scene'))
+        document['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+        document['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE, density_policy=SCENE_DENSITY_POLICY)
+        document['extensions']['capture_color_adapter'] = 'gosmos-offline-viewer-adapter/v1'
+        document['request_sha256'] = request_sha256(document)
+        validate_request(document)
+        exact = make_request(Path('exact'))
+        exact['extensions']['capture_color_adapter'] = 'gosmos-offline-viewer-adapter/v1'
+        exact['request_sha256'] = request_sha256(exact)
+        with self.assertRaises(ContractError):
+            validate_request(exact)
+
+    def test_scene_five_million_option_is_a_hard_transient_limit(self):
+        document = make_request(Path('scene'))
+        document['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+        document['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE, density_policy=SCENE_DENSITY_POLICY,
+            budget=dict(target=5000000, peak=5500000))
+        document['request_sha256'] = request_sha256(document)
+        with self.assertRaises(ContractError):
+            validate_request(document)
+        document['training']['budget']['peak'] = 5000000
+        document['request_sha256'] = request_sha256(document)
+        validate_request(document)

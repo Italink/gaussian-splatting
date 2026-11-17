@@ -81,6 +81,88 @@ def sampling_dataset(temporary):
 
 
 class CaptureCameraSamplingTests(unittest.TestCase):
+    def test_plain_cli_replays_fixed_display_adapter_and_rejects_cross_color_resume(self):
+        repository = Path(__file__).resolve().parents[1]
+        capabilities = build_capabilities(repository)
+        self.assertTrue(capabilities['ready'], 'A real CUDA Trainer is required')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = sampling_dataset(root)
+            request = make_request(dataset)
+            request['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+            request['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE,
+                density_policy=SCENE_DENSITY_POLICY, fixed_updates=60, budget=dict(target=1, peak=1))
+            request['trainer_fingerprint'] = dict(schema='gosmos-trainer-fingerprint/v1',
+                source_id=capabilities['source']['id'], content_sha256=capabilities['source']['content_sha256'],
+                capability_sha256=capabilities['capability_sha256'], license_sha256=capabilities['license']['sha256'])
+            results = []
+            for mode in ('hdr', 'display'):
+                request['output']['path'] = str(root / mode)
+                request['extensions'] = {} if mode == 'hdr' else dict(capture_color_adapter='gosmos-offline-viewer-adapter/v1')
+                request['request_sha256'] = request_sha256(request)
+                path = root / 'request.json'
+                path.write_text(json.dumps(request), encoding='utf-8')
+                process = subprocess.run([sys.executable, str(repository / 'gosmos_trainer.py'), 'run', '--request', str(path)],
+                    cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+                self.assertEqual(0, process.returncode, process.stdout[-4000:])
+                results.append(json.loads((root / mode / 'trainer-result.json').read_text()))
+            self.assertNotEqual(results[0]['supervision_fingerprint'], results[1]['supervision_fingerprint'],
+                'A frozen CLI request must select its color supervision and PLY semantics')
+            self.assertEqual('gosmos-offline-viewer-adapter/v1', results[1]['capture_color_adapter'])
+            request['resume']['checkpoint'] = results[0]['checkpoint']
+            request['output']['path'] = str(root / 'wrong-color-resume')
+            request['request_sha256'] = request_sha256(request)
+            path.write_text(json.dumps(request), encoding='utf-8')
+            process = subprocess.run([sys.executable, str(repository / 'gosmos_trainer.py'), 'run', '--request', str(path)],
+                cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            self.assertNotEqual(0, process.returncode)
+            events = [json.loads(line) for line in process.stdout.splitlines() if line.startswith('{')]
+            self.assertEqual('checkpoint_incompatible', next(event['payload']['code'] for event in events if event['type'] == 'failure'))
+
+    def test_real_entrypoint_cancellation_keeps_checkpoint_and_output_failure_is_typed(self):
+        import io
+        from unittest.mock import patch
+        from gosmos_trainer.cli import main
+        from gosmos_trainer.events import EventWriter
+        repository = Path(__file__).resolve().parents[1]
+        capabilities = build_capabilities(repository)
+        self.assertTrue(capabilities['ready'], 'A real CUDA Trainer is required')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = sampling_dataset(root)
+            for interruption, expected in ((KeyboardInterrupt, 130), (RuntimeError, 4)):
+                with self.subTest(interruption=interruption.__name__):
+                    request = make_request(dataset)
+                    output = root / interruption.__name__
+                    request['output']['path'] = str(output)
+                    request['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+                    request['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE,
+                        density_policy=SCENE_DENSITY_POLICY, fixed_updates=560, budget={'target': 1, 'peak': 1})
+                    request['trainer_fingerprint'] = dict(schema='gosmos-trainer-fingerprint/v1',
+                        source_id=capabilities['source']['id'], content_sha256=capabilities['source']['content_sha256'],
+                        capability_sha256=capabilities['capability_sha256'], license_sha256=capabilities['license']['sha256'])
+                    request['request_sha256'] = request_sha256(request)
+                    path = root / 'request.json'
+                    path.write_text(json.dumps(request), encoding='utf-8')
+                    class InterruptedOutput(io.StringIO):
+                        fired = False
+                        def write(self, text):
+                            value = json.loads(text)
+                            if not self.fired and value['type'] == 'progress' and value['payload']['completed'] >= 56:
+                                self.fired = True
+                                raise interruption('Controlled output interruption')
+                            return super().write(text)
+                    stream = InterruptedOutput()
+                    with patch('gosmos_trainer.cli.EventWriter', return_value=EventWriter(stream)):
+                        self.assertEqual(expected, main(['run', '--request', str(path)]))
+                    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+                    self.assertEqual('cancelled' if expected == 130 else 'failed', events[-1]['payload']['status'])
+                    self.assertTrue(list((output / 'checkpoints').glob('iteration_*.pt')),
+                        'Infrastructure interruption preserves a complete, resumable checkpoint')
+                    self.assertFalse((output / 'trainer-result.json').exists())
+                    if expected == 4:
+                        self.assertEqual('training_failed', events[-2]['payload']['code'])
+
     def test_real_cuda_refines_same_pose_scale_copies_and_keeps_independent_low_resolution_views(self):
         repository = Path(__file__).resolve().parents[1]
         capabilities = build_capabilities(repository)
@@ -116,6 +198,36 @@ class CaptureCameraSamplingTests(unittest.TestCase):
             self.assertEqual(140, sum(view['refinement_updates'] for view in usage.values()))
             self.assertEqual([0, 2, 3], result['camera_sampling']['refinement_camera_indices'])
             self.assertEqual(421, result['camera_sampling']['refinement_start_update'])
+            import torch
+            baseline = torch.load(result['checkpoint'], weights_only=False)
+            request['resume']['checkpoint'] = str(Path(request['output']['path']) / 'checkpoints/iteration_280.pt')
+            request['output']['path'] = str(root / 'resumed')
+            request['request_sha256'] = request_sha256(request)
+            path.write_text(json.dumps(request), encoding='utf-8')
+            resumed = subprocess.run([sys.executable, str(repository / 'gosmos_trainer.py'), 'run', '--request', str(path)],
+                cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            self.assertEqual(0, resumed.returncode, resumed.stdout[-4000:])
+            result2 = json.loads((root / 'resumed/trainer-result.json').read_text())
+            checkpoint2 = torch.load(result2['checkpoint'], weights_only=False)
+            self.assertEqual(result['camera_usage'], result2['camera_usage'])
+            self.assertEqual(baseline['runtime']['sampler'], checkpoint2['runtime']['sampler'])
+            self.assertTrue(torch.equal(baseline['runtime']['allocation']['ids'], checkpoint2['runtime']['allocation']['ids']))
+            for left, right in zip(baseline['model'][1:10], checkpoint2['model'][1:10]):
+                self.assertTrue(torch.allclose(left, right, rtol=1e-6, atol=1e-7),
+                    'Interrupted/resumed CUDA training must preserve the optimization trajectory')
+
+    def test_geometry_replay_restores_rng_ema_and_camera_usage(self):
+        from gosmos_trainer.capture_sampling import CaptureSampler
+        sampler = CaptureSampler((0, 1, 2, 3), (0, 2, 3), 104729, 7000)
+        for update in range(1, 4001):
+            index = sampler.draw(update)
+            sampler.observe(index, .1 * index)
+        restored = CaptureSampler((0, 1, 2, 3), (0, 2, 3), 104729, 7000)
+        restored.load_state_dict(sampler.state_dict())
+        for update in range(4001, 7001):
+            self.assertEqual(sampler.draw(update), restored.draw(update))
+        self.assertEqual(sampler.state_dict(), restored.state_dict())
+        self.assertGreater(sampler.draws['geometry_replay'], 0)
 
 
 if __name__ == '__main__':

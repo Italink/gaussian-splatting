@@ -195,7 +195,11 @@
     },
     "extensions": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
+        "capture_color_adapter": {
+          "const": "gosmos-offline-viewer-adapter/v1"
+        },
         "view_split_policy": {
           "enum": [
             "all_train",
@@ -226,5 +230,43 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "dataset": {
+            "properties": {
+              "schema": {
+                "const": "gosmos-scene-capture/v2"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "training": {
+            "properties": {
+              "budget": {
+                "properties": {
+                  "target": {
+                    "maximum": 5000000
+                  },
+                  "peak": {
+                    "maximum": 5000000
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "extensions": {"not": {"required": ["capture_color_adapter"]}}
+        }
+      }
+    }
+  ]
 }

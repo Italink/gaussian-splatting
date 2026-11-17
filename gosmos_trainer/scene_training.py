@@ -12,29 +12,38 @@ import numpy as np
 
 from .contract import SCENE_DATASET_SCHEMA, SCENE_DENSITY_POLICY, SCENE_SUPERVISION_PROFILE, sha256_json
 from .resources import TrainingResourceCollector
+from .capture_density import CAPTURE_DENSITY_CONFIG
 from .training import (
-    TRAINER_RESULT_SCHEMA, TrainingError, TrainingSummary, _TrainingTargetCache,
+    TRAINER_RESULT_SCHEMA, TrainingError, TrainingSummary,
     _build_render_cameras, _compatibility, _pipeline_arguments, _training_arguments,
-    _write_ply, validate_standard_ply,
+    validate_standard_ply,
 )
+from .capture_color import capture_target_cache, write_capture_ply
 
-CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v2"
+CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v3"
 SUPERVISION = {
     "schema": SCENE_SUPERVISION_PROFILE,
     "rgb_weight": 1.0, "coverage_weight": 0.5,
     "free_space_weight": 8.0,
-    "camera_sampling": "all-observations-then-same-pose-detail/v1",
+    "camera_sampling": "uniform-floor-geometry-replay/v2",
+    "geometry_replay_fraction": 0.25,
     "detail_refinement_start_fraction": 0.75,
     "depth_weight": 0.1, "normal_weight": 0.05,
+    "depth_normalization": "premultiplied-error-over-conditional-inverse-depth/v2",
+    "concentration_weight": 0.1,
+    "scale_prior_weight": 0.01,
+    "feature_lr": 0.005,
     "missing_geometry": "zero-moment-masked",
     "structural_similarity": "nonnegative-variance-cauchy-bounded-ssim/v1",
 }
 DENSITY = {
     "schema": SCENE_DENSITY_POLICY,
-    "allocation": "capture-gradient-ranked-budgeted-split",
-    "maximum_initial_points": 65536,
-    "gradient_threshold": 0.0002,
-    "maximum_round_growth_fraction": 0.25,
+    "allocation": "multi-view-supported-tangent-reallocation-prune-only-refinement/v2",
+    "evidence_interval": 1,
+    **CAPTURE_DENSITY_CONFIG,
+    "maximum_initial_points": 500000,
+    "recolor_seeds": True,
+    "dense_initialization": True,
     "allocation_end_fraction": 0.8,
 }
 
@@ -83,9 +92,24 @@ def capture_loss_components(rendered: dict[str, Any], target: Any, torch: Any) -
         loss = loss + components["free_space"]
     depth_mask = target.inverse_depth > 0.0
     if depth_mask.any():
-        relative = (rendered["inverse_depth_moment"] - target.inverse_depth).abs() / target.inverse_depth.clamp_min(1.0e-6)
+        conditional_depth = target.inverse_depth / target.coverage.clamp_min(1e-6)
+        relative = (rendered["inverse_depth_moment"] - target.inverse_depth).abs() / conditional_depth.clamp_min(1.0e-6)
         components["depth"] = SUPERVISION["depth_weight"] * relative[depth_mask].mean()
         loss = loss + components["depth"]
+        if 'inverse_depth_second_moment' in rendered and SUPERVISION['concentration_weight'] > 0:
+            q = target.inverse_depth / target.coverage.clamp_min(1e-6)
+            pool_max = torch.nn.functional.max_pool2d
+            core = (target.coverage > .999) & depth_mask
+            core = -pool_max(-core.float(), 3, 1, 1) > .5
+            maximum = pool_max(q, 3, 1, 1)
+            minimum = -pool_max(-q, 3, 1, 1)
+            core &= (maximum - minimum) < .05 * q
+            if core.any():
+                concentration = (rendered['inverse_depth_second_moment'] - 2 * q * rendered['inverse_depth_moment']
+                    + q.square() * rendered['alpha']).clamp_min(0) / q.square().clamp_min(1e-12)
+                components['concentration'] = SUPERVISION['concentration_weight'] * (
+                    (concentration + 1e-6).sqrt() - .001)[core].mean()
+                loss = loss + components['concentration']
     normal_mask = torch.linalg.vector_norm(target.normal, dim=0) > 1.0e-4
     if normal_mask.any():
         delta = (rendered["normal_moment"] - target.normal).abs().mean(dim=0)
@@ -96,6 +120,11 @@ def capture_loss_components(rendered: dict[str, Any], target: Any, torch: Any) -
 
 def capture_loss(rendered: dict[str, Any], target: Any, torch: Any) -> Any:
     return capture_loss_components(rendered, target, torch)[0]
+
+
+def capture_scale_prior(model: Any, evidence: Any, torch: Any) -> Any:
+    growth = torch.relu((model._scaling - evidence.reference_log_scales).exp() - 2).square().mean(1)
+    return (growth * evidence.spill_weights).sum() / evidence.spill_weights.sum().clamp_min(1e-8)
 
 
 def _densify_capture(model: Any, target: int, peak: int, torch: Any) -> tuple[int, int]:
@@ -109,15 +138,11 @@ def _densify_capture(model: Any, target: int, peak: int, torch: Any) -> tuple[in
         return 0, count
     order = torch.argsort(pressure[eligible], descending=True, stable=True)
     selected = eligible[order[:capacity]]
-    mask = torch.zeros(count, device=model.get_xyz.device)
-    mask[selected] = 1.0
-    model.tmp_radii = model.max_radii2D.clone()
-    model.densify_and_split(mask, 0.5, 1.0)
-    model.tmp_radii = None
-    return len(selected), count + len(selected) * 2
+    from .capture_density import tangent_split
+    return len(selected), tangent_split(model, selected)
 
 
-def _save(path: Path, model: Any, update: int, compatibility: dict[str, Any], loss: float, torch: Any) -> None:
+def _save(path: Path, model: Any, update: int, compatibility: dict[str, Any], loss: float, torch: Any, runtime: Any = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema": CHECKPOINT_PAYLOAD, "compatibility": compatibility,
@@ -126,13 +151,14 @@ def _save(path: Path, model: Any, update: int, compatibility: dict[str, Any], lo
         "exposure": model._exposure.detach(), "exposure_mapping": model.exposure_mapping,
         "python_random_state": random.getstate(), "numpy_random_state": np.random.get_state(),
         "torch_random_state": torch.random.get_rng_state(), "cuda_random_state": torch.cuda.get_rng_state_all(),
+        "runtime": runtime,
     }
     temporary = path.with_suffix(".tmp")
     torch.save(payload, temporary)
     os.replace(temporary, path)
 
 
-def _restore(path: Path, model: Any, arguments: Any, compatibility: dict[str, Any], torch: Any) -> tuple[int, float]:
+def _restore(path: Path, model: Any, arguments: Any, compatibility: dict[str, Any], torch: Any, runtime: Any = None) -> tuple[int, float]:
     try:
         payload = torch.load(path, map_location="cuda" if torch.cuda.is_available() else "cpu", weights_only=False)
     except Exception as error:
@@ -147,6 +173,8 @@ def _restore(path: Path, model: Any, arguments: Any, compatibility: dict[str, An
     if not isinstance(loss, (int, float)) or not math.isfinite(loss) or loss < 0:
         raise TrainingError("checkpoint_invalid", "Capture checkpoint loss is invalid")
     try:
+        if runtime is not None:
+            runtime.update(payload['runtime'])
         model._exposure = torch.nn.Parameter(payload["exposure"].cuda().requires_grad_(True))
         model.exposure_mapping = payload["exposure_mapping"]
         model.pretrained_exposures = None
@@ -160,16 +188,24 @@ def _restore(path: Path, model: Any, arguments: Any, compatibility: dict[str, An
     count = len(model.get_xyz)
     if not 1 <= count <= min(compatibility["budget"]["target"], compatibility["budget"]["peak"]):
         raise TrainingError("checkpoint_invalid", "Capture checkpoint exceeds the Gaussian budget")
+    parameters = (model._xyz, model._features_dc, model._features_rest, model._scaling, model._rotation, model._opacity)
+    if any(not torch.isfinite(parameter).all() for parameter in parameters):
+        raise TrainingError('checkpoint_invalid', 'Capture checkpoint contains non-finite Gaussian parameters')
+    if not math.isfinite(model.spatial_lr_scale) or model.spatial_lr_scale <= 0:
+        raise TrainingError('checkpoint_invalid', 'Capture checkpoint has an invalid spatial scale')
     return update, float(loss)
 
 
 def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities: Any, writer: Any) -> TrainingSummary:
     import torch
+    from .capture_density import CaptureAllocation
+    from .capture_sampling import CaptureSampler
     from gaussian_renderer import render
     from scene.gaussian_model import GaussianModel
     from utils.graphics_utils import BasicPointCloud
 
     settings = document["training"]
+    color_adapter = document.get('extensions', {}).get('capture_color_adapter')
     if dataset.schema != SCENE_DATASET_SCHEMA or dataset.surface is not None:
         raise TrainingError("dataset_incompatible", "Capture Training requires a scene Dataset without a source surface")
     if settings["supervision_profile"] != SCENE_SUPERVISION_PROFILE or settings["density_policy"] != SCENE_DENSITY_POLICY:
@@ -192,9 +228,23 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     extent = max(float(np.linalg.norm(np.ptp(positions, axis=0))), 0.01)
     cameras = _build_render_cameras(dataset, extent, torch)
     train_indices = tuple(view.camera_index for view in dataset.views_for_split("train"))
+    pose_keys = {}
+    pose_ids = {}
+    for index in train_indices:
+        camera = dataset.cameras[index]
+        key = (camera.center_training_meters.tobytes(), camera.rotation_rows.tobytes())
+        pose_ids[index] = pose_keys.setdefault(key, len(pose_keys))
     refinement_indices = _detail_refinement_indices(dataset, train_indices)
     refinement_start_update = math.floor(settings["fixed_updates"] * SUPERVISION["detail_refinement_start_fraction"]) + 1
-    targets = _TrainingTargetCache(dataset, train_indices, torch, "cuda")
+    targets = capture_target_cache(dataset, train_indices, torch, "cuda", color_adapter)
+    initialization = {'strategy': 'CapturedForeground', 'gaussians': count}
+    if DENSITY['recolor_seeds'] or DENSITY['dense_initialization']:
+        from .capture_initialization import initialize_capture
+        pool, initialization = initialize_capture(dataset, targets, min(DENSITY['maximum_initial_points'],
+            settings['budget']['target'], settings['budget']['peak']), DENSITY['dense_initialization'], DENSITY['recolor_seeds'])
+        count = len(pool.positions)
+        positions = pool.positions
+        indices = np.arange(count)
     model = GaussianModel(0)
     model.create_from_pcd(BasicPointCloud(positions, pool.colors[indices], pool.normals[indices]), cameras, extent)
     with torch.no_grad():
@@ -208,35 +258,64 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         model._rotation.copy_(torch.nn.functional.normalize(rotations, dim=1))
         model._scaling[:, 2] -= math.log(4.0)
     arguments = _training_arguments(settings["fixed_updates"])
+    arguments.feature_lr = SUPERVISION['feature_lr']
     model.training_setup(arguments)
-    profile_fingerprint, density_fingerprint = sha256_json(SUPERVISION), sha256_json(DENSITY)
-    initialization = {"strategy": "CapturedForeground", "gaussians": count}
+    supervision_identity = dict(SUPERVISION)
+    if color_adapter is not None:
+        supervision_identity['capture_color_adapter'] = color_adapter
+    profile_fingerprint, density_fingerprint = sha256_json(supervision_identity), sha256_json(DENSITY)
     compatibility = _compatibility(document, dataset, profile_fingerprint, density_fingerprint, initialization)
     completed, final_loss = 0, 0.0
+    allocation = CaptureAllocation(model, DENSITY)
+    sampler = CaptureSampler(train_indices, refinement_indices, settings['seed'], settings['fixed_updates'],
+        SUPERVISION['geometry_replay_fraction'], SUPERVISION['detail_refinement_start_fraction'])
+    runtime = {}
     if document["resume"]["checkpoint"]:
-        completed, final_loss = _restore(Path(document["resume"]["checkpoint"]), model, arguments, compatibility, torch)
+        completed, final_loss = _restore(Path(document["resume"]["checkpoint"]), model, arguments, compatibility, torch, runtime)
+        try:
+            allocation.load_state_dict(runtime['allocation'])
+            sampler.load_state_dict(runtime['sampler'])
+            if len(allocation.ids) != len(model.get_xyz) or sum(sampler.usage.values()) != completed:
+                raise ValueError('Capture runtime rows or update counts do not match the model')
+            if ((allocation.birth > completed).any() or (allocation.last_pose >= len(pose_keys)).any()
+                    or (allocation.last_geometry_support_pose >= len(pose_keys)).any()
+                    or (allocation.last_spill_pose >= len(pose_keys)).any()):
+                raise ValueError('Capture checkpoint birth or pose metadata is invalid')
+            if (not len(model.get_xyz) <= runtime['peak_count'] <= settings['budget']['peak'] or
+                    not math.isfinite(runtime['loss_ema']) or runtime['loss_ema'] < 0 or
+                    any(not isinstance(value, int) or value < 0 for value in runtime['mutation_totals'].values())):
+                raise ValueError('Capture checkpoint diagnostics are invalid')
+        except (ValueError, KeyError, TypeError) as error:
+            raise TrainingError('checkpoint_invalid', str(error)) from error
         writer.emit("lifecycle", {"state": "resumed", "completed": completed})
     count = len(model.get_xyz)
-    peak_count = count
+    peak_count = runtime.get('peak_count', count)
+    loss_ema = runtime.get('loss_ema', final_loss)
+    mutation_totals = runtime.get('mutation_totals', {})
     allocation_start = min(500, max(50, settings["fixed_updates"] // 20))
     allocation_interval = min(100, max(10, settings["fixed_updates"] // 50))
     writer.emit("lifecycle", {"state": "training", "completed": completed, "total": settings["fixed_updates"],
         "gaussians": count, "profile_fingerprint": profile_fingerprint, "density_fingerprint": density_fingerprint})
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
     pipeline = _pipeline_arguments()
-    view_updates = {index: 0 for index in train_indices}
-    refinement_updates = {index: 0 for index in train_indices}
+    view_updates = sampler.usage
+    refinement_updates = sampler.refinement_usage
+    checkpoint_interval = min(1000, max(50, settings['fixed_updates'] // 10))
+    output = Path(document['output']['path'])
     last_metric_time = time.monotonic()
+    last_phase = None
     for update in range(completed + 1, settings["fixed_updates"] + 1):
         refining = update >= refinement_start_update
-        active_indices = refinement_indices if refining else train_indices
-        camera_index = active_indices[random.randrange(len(active_indices))]
-        view_updates[camera_index] += 1
-        if refining:
-            refinement_updates[camera_index] += 1
+        phase = ('bootstrap' if update < allocation_start else
+            'allocation' if update < settings['fixed_updates'] * DENSITY['allocation_end_fraction'] else 'refinement')
+        camera_index = sampler.draw(update)
         model.update_learning_rate(update)
-        rendered = render(cameras[camera_index], model, pipeline, background, geometry_moments=True)
-        loss, components = capture_loss_components(rendered, targets.get(camera_index), torch)
+        target = targets.get(camera_index)
+        rendered = render(cameras[camera_index], model, pipeline, background, geometry_moments=True,
+            attribution_mask=(target.coverage == 0).float() if update % DENSITY['evidence_interval'] == 0 else None)
+        loss, components = capture_loss_components(rendered, target, torch)
+        components['scale_prior'] = SUPERVISION['scale_prior_weight'] * capture_scale_prior(model, allocation.scale_evidence(), torch)
+        loss = loss + components['scale_prior']
         if not torch.isfinite(loss).item():
             raise TrainingError("training_nonfinite", "Capture Training produced a non-finite loss")
         loss.backward()
@@ -244,6 +323,11 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
             if parameter.grad is not None and not torch.isfinite(parameter.grad).all().item():
                 raise TrainingError("training_nonfinite", "Capture Training produced a non-finite gradient")
         with torch.no_grad():
+            geometry_score = float(torch.stack([value.detach() for name, value in components.items()
+                if name in {'coverage', 'free_space', 'depth', 'normal'}]).sum())
+            sampler.observe(camera_index, geometry_score)
+            if update % DENSITY['evidence_interval'] == 0:
+                allocation.observe(model, rendered, target, cameras[camera_index], pose_ids[camera_index])
             if rendered["viewspace_points"].grad is not None:
                 visible = rendered["radii"] > 0
                 model.max_radii2D[visible] = torch.maximum(model.max_radii2D[visible], rendered["radii"][visible].float())
@@ -253,26 +337,50 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
             model._scaling.clamp_(min=math.log(extent * 1.0e-5), max=math.log(extent))
             model._opacity.clamp_(-12.0, 12.0)
             model._features_dc.clamp_(min=-0.5 / 0.28209479177387814)
-            if allocation_start <= update < settings["fixed_updates"] * DENSITY["allocation_end_fraction"] and update % allocation_interval == 0:
-                _, live_count = _densify_capture(model, settings["budget"]["target"], settings["budget"]["peak"], torch)
+            if (phase != 'bootstrap' and update % allocation_interval == 0
+                    and update <= settings['fixed_updates'] - DENSITY['grace_updates']):
+                plan_started = time.perf_counter()
+                plan = allocation.plan(model, update, phase, settings['budget']['target'], settings['budget']['peak'])
+                plan_hash = sha256_json(dict(split=allocation.ids[plan.split].tolist(), prune=allocation.ids[plan.prune].tolist(),
+                    update=update, unmet=plan.unmet))
+                plan_seconds = time.perf_counter() - plan_started
+                apply_started = time.perf_counter()
+                live_count = allocation.apply(model, plan, update, settings['budget']['target'], settings['budget']['peak'])
+                apply_seconds = time.perf_counter() - apply_started
                 peak_count = max(peak_count, live_count)
                 count = len(model.get_xyz)
+                reasons = dict(plan.reason_counts, unmet_demand=plan.unmet)
+                for reason, value in reasons.items():
+                    mutation_totals[reason] = mutation_totals.get(reason, 0) + value
+                writer.emit('density', dict(cycle=update, phase=phase, active_before=count - len(plan.split) + len(plan.prune),
+                    active_after=count, peak=live_count, plan_sha256=plan_hash, ordinary_mutations=len(plan.split) + len(plan.prune),
+                    mandatory_mutations=0, saturation=plan.unmet > 0, reason_counts=reasons, snapshot_seconds=0., aggregate_seconds=0.,
+                    window_seconds=0., plan_seconds=plan_seconds, apply_seconds=apply_seconds))
         final_loss = float(loss.detach())
+        loss_ema = final_loss if update == 1 else .9 * loss_ema + .1 * final_loss
+        if update % checkpoint_interval == 0:
+            _save(output / 'checkpoints' / f'iteration_{update}.pt', model, update, compatibility, final_loss, torch,
+                dict(allocation=allocation.state_dict(), sampler=sampler.state_dict(), peak_count=peak_count,
+                    loss_ema=loss_ema, mutation_totals=mutation_totals))
         metric_time = time.monotonic()
-        if update == completed + 1 or metric_time - last_metric_time >= 0.5 or update == settings["fixed_updates"]:
+        if update == completed + 1 or phase != last_phase or metric_time - last_metric_time >= 0.5 or update == settings["fixed_updates"]:
             last_metric_time = metric_time
             writer.emit("progress", {"completed": update, "total": settings["fixed_updates"]})
             writer.emit("metric", {"update": update, "loss": final_loss, "appearance_reference_penalty": 0.0,
-                "appearance_gamut_penalty": 0.0, "phase": "capture_optimization", "gaussians": count, "active_sh_degree": 0,
+                "appearance_gamut_penalty": 0.0, "phase": phase, "gaussians": count, "active_sh_degree": 0,
+                "camera_index": camera_index, "loss_ema": loss_ema, "ema_old_weight": .9,
                 "peak_gaussians": peak_count,
                 "losses": dict(zip(components, torch.stack(tuple(components.values())).detach().cpu().tolist()))})
             writer.emit("resource", {"update": update, "gaussians": count, "peak_gaussians": peak_count, **resources.sample(torch)})
+        last_phase = phase
     output = Path(document["output"]["path"])
     checkpoint = output / "checkpoints" / f"iteration_{settings['fixed_updates']}.pt"
     ply = output / "point_cloud" / f"iteration_{settings['fixed_updates']}" / "point_cloud.ply"
     result = output / "trainer-result.json"
-    _save(checkpoint, model, settings["fixed_updates"], compatibility, final_loss, torch)
-    _write_ply(model, ply)
+    _save(checkpoint, model, settings["fixed_updates"], compatibility, final_loss, torch,
+        dict(allocation=allocation.state_dict(), sampler=sampler.state_dict(), peak_count=peak_count,
+            loss_ema=loss_ema, mutation_totals=mutation_totals))
+    write_capture_ply(model, ply, color_adapter)
     count = validate_standard_ply(ply, settings["budget"]["target"], settings["budget"]["peak"])
     resource_values = resources.sample(torch)
     result_document = {
@@ -284,13 +392,25 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
                           "refinement_updates": refinement_updates[index]}
                          for index, updates in view_updates.items()],
         "camera_sampling": {"policy": SUPERVISION["camera_sampling"],
+                            "draws": sampler.draws, "geometry_ema": sampler.ema,
                             "refinement_start_update": refinement_start_update,
                             "refinement_camera_indices": list(refinement_indices)},
         "target_cache": {"strategy": targets.strategy, "decoded_bytes": targets.decoded_bytes,
                          "resident_bytes": targets.resident_bytes},
         "trainer_fingerprint": document["trainer_fingerprint"], "supervision_profile": SCENE_SUPERVISION_PROFILE,
         "supervision_fingerprint": profile_fingerprint, "density_policy": SCENE_DENSITY_POLICY,
+        "capture_color_adapter": color_adapter,
         "density_fingerprint": density_fingerprint, "initialization": initialization,
+        "mutation_totals": mutation_totals,
+        "allocation_evidence": {
+            "scope": "recent decayed multi-view evidence; contribution is not reconstruction utility",
+            "observed_gaussians": int((allocation.state['observations'] > 0).sum()),
+            "geometry_supported_gaussians": int((allocation.state['geometry_support'] >= DENSITY['minimum_support']).sum()),
+            "positive_contribution_gaussians": int((allocation.state['utility'] > 0).sum()),
+            "mean_observations": float(allocation.state['observations'].mean()),
+            "mean_coverage_demand": float((allocation.state['coverage'] / allocation.state['observations'].clamp_min(1)).mean()),
+            "mean_rgb_demand": float((allocation.state['rgb'] / allocation.state['observations'].clamp_min(1)).mean()),
+        },
         "output_profile": document["output"]["profile"], "fixed_updates": settings["fixed_updates"],
         "gaussian_count": count, "peak_gaussian_count": peak_count, "active_sh_degree": 0,
         "final_loss": final_loss, "resources": resource_values, "ply": str(ply), "checkpoint": str(checkpoint),

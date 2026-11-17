@@ -33,6 +33,7 @@ def render(
     use_trained_exp=False,
     geometry_moments=False,
     transmittance_early_out=True,
+    attribution_mask=None,
 ):
     """
     Render the scene.
@@ -69,6 +70,7 @@ def render(
         antialiasing=pipe.antialiasing,
         geometry_moments=geometry_moments,
         transmittance_early_out=transmittance_early_out,
+        attribution_mask=attribution_mask,
     )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
@@ -149,6 +151,8 @@ def render(
 
     if geometry_moments:
         rendered_image, radii, depth_image, geometry, contribution = rasterized
+        masked_contribution = contribution[1] if contribution.ndim == 2 else None
+        contribution = contribution[0] if contribution.ndim == 2 else contribution
     else:
         rendered_image, radii, depth_image = rasterized
 
@@ -186,5 +190,8 @@ def render(
             "projected_footprint": torch.pi * radii.to(torch.float32).square(),
             "means2D": screenspace_points,
         }
+        if masked_contribution is not None:
+            out['attribution']['free_space_contribution'] = masked_contribution
+            out['attribution']['free_space_fraction'] = (masked_contribution / contribution.clamp_min(1e-12)).clamp(0, 1)
 
     return out

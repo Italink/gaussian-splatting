@@ -14,8 +14,9 @@ OUTPUT_PROFILE = "gosmos-standard-3dgs-ply/v1"
 BASECOLOR_SH_DEGREE = 0
 DATASET_SCHEMA = "gosmos-model-to-gs/v2"
 SCENE_DATASET_SCHEMA = "gosmos-scene-capture/v2"
-SCENE_SUPERVISION_PROFILE = "gosmos-capture-supervision/v1"
-SCENE_DENSITY_POLICY = "gosmos-capture-density/v1"
+SCENE_SUPERVISION_PROFILE = "gosmos-capture-supervision/v2"
+SCENE_DENSITY_POLICY = "gosmos-capture-density/v2"
+CAPTURE_DISPLAY_ADAPTER = "gosmos-offline-viewer-adapter/v1"
 ALL_TRAIN_VIEW_SPLIT_POLICY = "all_train"
 BENCHMARK_HOLDOUT_VIEW_SPLIT_POLICY = "benchmark_holdout"
 VIEW_SPLIT_POLICIES = frozenset(
@@ -297,6 +298,8 @@ def validate_request(
     peak = _require_integer(budget, "peak", target)
     if peak < target:
         raise ContractError("invalid_field", "training.budget.peak must be >= target")
+    if dataset_schema == SCENE_DATASET_SCHEMA and peak > 5000000:
+        raise ContractError('invalid_field', 'Capture Training has a hard transient Gaussian limit of 5,000,000')
 
     resume = _require_mapping(document, "resume")
     _require_exact_fields(resume, {"checkpoint", "compatibility"}, "resume")
@@ -311,7 +314,7 @@ def validate_request(
     if not isinstance(extensions, Mapping):
         raise ContractError("invalid_field", "extensions must be an object")
     unknown_extensions = sorted(
-        set(extensions) - {"initialization", "view_split_policy"}
+        set(extensions) - {"initialization", "view_split_policy", "capture_color_adapter"}
     )
     if unknown_extensions:
         raise ContractError(
@@ -320,6 +323,10 @@ def validate_request(
         )
     initialization_schema = _validate_initialization_extension(extensions)
     _validate_view_split_policy_extension(extensions)
+    color_adapter = extensions.get('capture_color_adapter')
+    if 'capture_color_adapter' in extensions and (dataset_schema != SCENE_DATASET_SCHEMA
+            or color_adapter != CAPTURE_DISPLAY_ADAPTER):
+        raise ContractError('unsupported_variant', 'Capture color adapter must be the fixed scene-only display adapter')
 
     if capabilities is not None:
         if capabilities.get("schema") != CAPABILITIES_SCHEMA:
@@ -332,6 +339,8 @@ def validate_request(
         _require_supported(capabilities, "density_policies", density_policy)
         _require_supported(capabilities, "output_profiles", output_profile)
         _require_supported(capabilities, "checkpoints", checkpoint_schema)
+        if color_adapter is not None and color_adapter not in capabilities.get('features', []):
+            raise ContractError('unsupported_capability', 'Trainer does not support the requested Capture color adapter')
         if initialization_schema is not None:
             _require_supported(
                 capabilities, "initializations", initialization_schema

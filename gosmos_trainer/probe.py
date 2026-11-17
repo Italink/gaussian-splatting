@@ -7,6 +7,7 @@ from typing import Any
 
 from .contract import (
     CAPABILITIES_SCHEMA,
+    CAPTURE_DISPLAY_ADAPTER,
     CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
     DENSITY_POLICIES,
@@ -38,6 +39,7 @@ def collect_environment() -> dict[str, Any]:
         "smoke_ok": False,
         "rasterizer_contract": "",
         "rasterizer_contract_ok": False,
+        "masked_contribution_contract_ok": False,
     }
     try:
         import torch
@@ -54,6 +56,9 @@ def collect_environment() -> dict[str, Any]:
         environment["rasterizer_contract_ok"] = (
             environment["rasterizer_contract"] == RASTERIZER_CONTRACT
         )
+        masked_contract = getattr(rasterizer, 'masked_contribution_contract', lambda: 'unsupported')()
+        environment['masked_contribution_contract'] = masked_contract
+        environment['masked_contribution_contract_ok'] = masked_contract == 'gosmos-raster-masked-contribution/v1'
         importlib.import_module("gaussian_renderer")
         importlib.import_module("fused_ssim")
         importlib.import_module("gosmos_trainer.density")
@@ -182,6 +187,11 @@ def build_capabilities(
         "parallel_validated_packed_cache_v1",
         "texture_gradient_seed_candidates_v1",
         "scale_aware_projection_frustum_v1",
+        "capture_multiview_initialization_v1",
+        "capture_evidence_reallocation_v2",
+        "capture_sampler_checkpoint_v2",
+        "target_masked_forward_contribution_v1",
+        CAPTURE_DISPLAY_ADAPTER,
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,
@@ -199,5 +209,6 @@ def build_capabilities(
             and environment_value.get("cuda_available")
             and environment_value.get("smoke_ok")
             and environment_value.get("rasterizer_contract_ok")
+            and environment_value.get("masked_contribution_contract_ok")
         ),
     }

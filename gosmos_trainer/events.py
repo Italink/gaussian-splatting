@@ -206,6 +206,11 @@ def _validate_payload(event_type: str, payload: dict[str, Any]) -> bool:
                 or not _is_integer(payload.get("gaussians"), 1)
                 or payload["peak_gaussians"] < payload["gaussians"]):
                 return False
+        if 'camera_index' in payload:
+            fields |= {'camera_index', 'loss_ema', 'ema_old_weight'}
+            if not (_is_integer(payload.get('camera_index')) and _is_number(payload.get('loss_ema'))
+                    and _is_number(payload.get('ema_old_weight')) and payload['ema_old_weight'] <= 1):
+                return False
         return (
             _has_exact_fields(payload, fields)
             and _is_integer(payload["update"], 1)

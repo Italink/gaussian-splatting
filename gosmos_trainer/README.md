@@ -2,17 +2,27 @@
 
 ## Actor Scene Capture Training
 
-`gosmos-scene-capture/v2` 配套使用 `gosmos-capture-supervision/v1` 与 `gosmos-capture-density/v1`。三者通过 capabilities、request、Dataset hash 与 checkpoint compatibility 显式绑定。加载时需传入 `load_dataset(path, expected_schema="gosmos-scene-capture/v2")`；默认加载仍严格使用 Static Mesh exact-geometry contract。
+`gosmos-scene-capture/v2` 配套使用 `gosmos-capture-supervision/v2` 与 `gosmos-capture-density/v2`。三者通过 capabilities、request、Dataset hash 与 checkpoint compatibility 显式绑定。加载时需传入 `load_dataset(path, expected_schema="gosmos-scene-capture/v2")`；默认加载仍严格使用 Static Mesh exact-geometry contract。
 
 Scene Dataset 保留原有 camera、PNG16 moments、HDR decode、transform、material metadata 与 Initial Points 格式，但不包含 `surface.ply`，`surface` 与 `surface_query` 均为 `None`。Coverage 来自选中 Primitive 的 foreground；缺失 depth/normal 以零 moment 表示，相应 loss 只消费有效 channel，不能执行 source-triangle Surface Shell 或 Surface Anchor queries。
 
-UE 按每个 camera 的实际 foreground pixels 分配 seeds：有 depth 时 back-project；无 depth 时使用 selection bounds center 所在 camera-depth plane。初始 seed 数量受 target、peak 与 65,536 上限约束；采样预算用于 foreground，不按整张图的背景面积稀释。Seed color 来自已累积的 linear color moments，normal 来自可用的 Capture normal。
+UE 按每个 camera 的实际 foreground pixels 分配 seeds：有 depth 时 back-project；无 depth 时使用 selection bounds center 所在 camera-depth plane。Trainer 的初始化上限由 scene policy 冻结，并同时受 target/peak 约束。`capture_initialization` 可从已有有效 depth/normal 融合有至少两个不同 pose 支持的 bounded candidates，或按同一监督色彩空间重取 seed color；同pose的尺寸副本不能冒充 multi-view。无有效 depth 的原 seeds 保留明确 uncertainty，不造 source surface。
 
-Trainer 优化 XYZ、scale、rotation、opacity 与 SH DC；RGB loss 对 foreground 单独归一化，并保留全图 RGB、Coverage、局部 structural similarity 和有效 geometry moments。初始 Gaussian local-Z 对齐 Capture normal，normal scale 比 tangent scale 更薄。前 80% updates 内按累计 screen-space gradient 的稳定次序选择需要细化的 Gaussian，执行受 target / transient peak 双预算约束的 split；没有 error pressure 时不会为了填满预算而增密。它不依赖 source triangles，不执行 exact Surface Shell / Surface Anchor queries。
+Trainer 优化 XYZ、scale、rotation、opacity 与 SH DC；保留 RGB、Coverage、SSIM 和有效 geometry moments。Depth moment error 以 conditional inverse depth 归一化，避免除以很小的 Coverage；second-moment concentration 只用于稳定 core depth，不强制压平 AA/depth discontinuity。初始 local-Z 对齐可用 normal，normal scale 更薄；XYZ 仍自由优化，不执行每步投影、Surface Shell 或 Surface Anchor queries。
 
-Scene checkpoint payload 使用独立 `gosmos-capture-checkpoint-payload/v2`，保存模型、Adam、RNG、update、loss 与 compatibility fingerprints。不同 Dataset、Trainer、supervision/density、seed、update budget 或 Gaussian budget 明确拒绝 resume；旧 exact-geometry payload 也不能混用。输出继续使用 standard Graphdeco PLY 与 common Gosmos Result Validator/build/publish。
+`capture_density` 将带 multi-pose support 的 Coverage/detail demand 与 joint optimization pressure 分开，使用实际 contribution、depth/normal consistency、grace 和 stable IDs 形成 split/prune plan。Behind-surface occlusion 不作 free-space contradiction；单 view、大 radius、黑色或低 opacity 均不能独立触发删除。Children 沿受支持的 tangent 放置。Allocation 饱和时回收 persistent conflict donor 后重分配，否则记录 unmet demand；Refinement 继续 prune persistent conflict，但不再创建 children，保证已有点的优化时间。cycle-end target 与 transient peak 在 apply 前验证。Scene peak 的硬上限为5M，不能隐式扩到5.5M。
+
+Bootstrap 收集 geometry evidence，Allocation 允许有支持的 growth 与 budget-neutral reallocation，Refinement 只保留 persistent-conflict prune。Camera sampling 先覆盖全部 observations，再将同pose低分辨率副本的末段 updates 交给 detail view。后半程使用75% uniform /25% geometry-error replay 的概率 mixture；不宣称有限窗口的严格配额。最终必须核对所有原 camera 的实际 usage。
+
+每次 actual update 都记录 evidence。实际 forward free-space contribution 使用独立的 spill observation/pose channel；即使 projected center 被前景遮挡，仍记录可见 wings 的真实 spill。Depth conflict 与 geometry support 继续使用非 occluded 的有效 depth/normal，spill 不会单独授权 topology mutation。
+
+Scene checkpoint payload 使用独立 `gosmos-capture-checkpoint-payload/v3`，保存模型、Adam、global/sampler RNG、geometry EMA、camera usage、stable IDs/lineage、evidence、grace、peak、loss EMA 与 mutation diagnostics。周期性 checkpoint 原子落盘；取消/失败不发布成功 result。不同 Dataset、Trainer、supervision/density、seed、updates 或 budget 明确拒绝 resume；旧 scene v2 与 exact payload 不混用。Metadata dtype、finite/range 与 pose/update bounds 必须有效。输出继续使用 standard Graphdeco PLY。
 
 ## Capture 与 PLY Color
+
+离线已验收的 CitySample viewer 映射通过显式 scene-only request extension 选择：`"extensions": {"capture_color_adapter": "gosmos-offline-viewer-adapter/v1"}`。该版本固定为既有 `-6 EV / extended-sRGB-straight-then-premultiply / direct-display-DC`，不提供新的曝光调参。Capabilities 的 features 声明此 ID，schema/validator 拒绝其他版本及 Static Mesh exact input。
+
+原生 `gosmos_trainer.py run --request ...` 局部选择 target cache 与 PLY writer，adapter ID 纳入 supervision/checkpoint identity；跨颜色模式 resume 明确拒绝。省略 extension 时继续使用原生 linear HDR supervision 和既有 PLY 编码。验证 runner 仅生成请求、调用原生 CLI、归档原始 stdout/diagnostics 与评估，不再修改 Trainer globals。
 
 Static Mesh 与 Actor 的 Include Lighting 均保存未经过 exposure / tonemapping / color grading 的 linear scene radiance；关闭时保存 linear BaseColor。Capture 与 Conversion Source preview 关闭 Reflection Environment、SSR、Lumen Reflections、Fog / Volumetric Fog、Bloom，以及 Atmosphere / Cloud 合成。Actor 保留冻结的 Source World 灯光；独立 Static Mesh Asset 使用 Capture lighting settings。Preview Exposure 只影响显示，不烘焙进训练颜色。
 
@@ -24,7 +34,9 @@ Static Mesh 与 Actor 的 Include Lighting 均保存未经过 exposure / tonemap
 
 `metric` event 在原有字段之外允许成对携带 `peak_gaussians` 与 `losses`。前者为本次 Trainer 执行中观测到的 Gaussian allocation peak，包含 split 的 transient points；后者为本次 update 实际参与优化的加权 loss contributions。Scene Capture 包含 RGB、SSIM、Coverage，以及有有效监督时的 Depth / Normal；缺失几何监督时省略对应项。所有 contributions 之和对应 Total Loss，不改变 loss weights 或 optimization。Exact-geometry path 使用已有 diagnostics；fast path 未计算明细时明确报告合计的 Supervision。
 
-Scene Capture 在首个 update、最终 update 和约每 0.5 秒发送一次 metrics。UE 通过既有 Backend progress text 展示 GS / Peak、Total Loss 和 component losses，进度条、iteration counts 与 elapsed time 保持独立。配对的 `progress` event 仍进入原始 log；UI 由同次 update 的 `metric` 刷新，避免临时清空明细。旧的基础 metric payload 继续支持，只展示已提供的计数与 Total，不虚构零值。
+Scene Capture 在首个、phase 变化、最终 update 和约每0.5秒发送 metrics。新增成组的 `camera_index`、`loss_ema`、`ema_old_weight`；UE 将 raw Total Loss 与明确标注 old weight 的 EMA 分开显示。Density event 记录 mutation reason/count、saturation/unmet demand、plan identity 与时长。进度条、actual updates、component losses 和 resource snapshots 保持独立；旧基础 metric shape 继续支持。
+
+`Scripts/Training/ValidateCapture245.py` 绑定指定 Trainer source、复核单一 Dataset hash、冻结 request/provenance，沿用已验收 batch-local color adapter，并独立评估全部217 cameras。`CompareCapture245.py` 使用原 RGB/Coverage/background/depth/normal 定义逐项判定，不用 training loss 或 composite score 代替质量门槛。现有 Dataset、已验收 PLY 和旧研究 outputs 不覆盖。UE production process smoke 使用 `GOSMOS_TEST_PYTHON` 与 `GOSMOS_TEST_CAPTURE_TRAINER_REQUEST`，直接消费冻结的 existing-Dataset request，不进行 Plan/Capture。
 
 ## Native Raster Geometry Moments
 
@@ -36,6 +48,9 @@ Trainer capability 现在声明 `rasterizers = ["gosmos-raster-moments/v1"]`。p
 - `attribution.contribution`：per-Gaussian accumulated compositing weight。
 - `attribution.projected_footprint`：由 native radius 得到的 pixel footprint。
 - `attribution.means2D.grad`：backward 后的 screen-space optimization pressure。
+- 指定 `attribution_mask=(target.coverage == 0).float()` 时，额外返回 `free_space_contribution` 与 `free_space_fraction`，在相同 forward/early-out 路径按实际 `T×alpha` 累计。画外 projected center 的实际 contributors 也能获得 evidence；不以 opacity Alpha sensitivity 代替 contribution。
+
+Core `gosmos-raster-moments/v1` 与无mask调用保持兼容；新增 `gosmos-raster-masked-contribution/v1` capability 必须由实际加载的 native binary 声明。旧 binary 即使能输出 geometry moments，也不能通过新 Trainer preflight。需要重编译 bundled rasterizer；本次 Windows evidence 使用 conda CUDA12.8、MSVC14.44、`DISTUTILS_USE_SDK=1` 与显式 conda `Library/lib` linker path，实际 binary SHA 和 build log 一并归档。
 
 `gosmos-exact-geometry/draft-1` 使用这些 outputs 形成 differentiable loss、typed diagnostics 与 `Density Evidence`。`gosmos-source-aware-density/draft-1` 再消费 immutable snapshot/evidence/surface/phase/budget，返回 declarative `Mutation Plan`；三个层次不能直接修改彼此 state。
 
