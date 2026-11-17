@@ -209,14 +209,30 @@ class SceneCaptureContractTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             validate_request(exact)
 
-    def test_scene_five_million_option_is_a_hard_transient_limit(self):
+    def test_scene_explicit_budget_is_not_limited_to_five_million(self):
         document = make_request(Path('scene'))
         document['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
         document['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE, density_policy=SCENE_DENSITY_POLICY,
             budget=dict(target=5000000, peak=5500000))
         document['request_sha256'] = request_sha256(document)
-        with self.assertRaises(ContractError):
-            validate_request(document)
+        validate_request(document)
         document['training']['budget']['peak'] = 5000000
         document['request_sha256'] = request_sha256(document)
         validate_request(document)
+
+    def test_scene_can_explicitly_disable_both_count_limits(self):
+        document = make_request(Path('scene'))
+        document['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+        document['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE, density_policy=SCENE_DENSITY_POLICY,
+            budget=dict(target=None, peak=None))
+        document['request_sha256'] = request_sha256(document)
+        validate_request(document)
+        document['training']['budget']['target'] = 100
+        document['request_sha256'] = request_sha256(document)
+        with self.assertRaises(ContractError):
+            validate_request(document)
+        exact = make_request(Path('exact'))
+        exact['training']['budget'] = dict(target=None, peak=None)
+        exact['request_sha256'] = request_sha256(exact)
+        with self.assertRaises(ContractError):
+            validate_request(exact)

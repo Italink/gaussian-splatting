@@ -162,11 +162,11 @@
           ],
           "properties": {
             "target": {
-              "type": "integer",
+              "type": ["integer", "null"],
               "minimum": 1
             },
             "peak": {
-              "type": "integer",
+              "type": ["integer", "null"],
               "minimum": 1
             }
           }
@@ -249,14 +249,10 @@
           "training": {
             "properties": {
               "budget": {
-                "properties": {
-                  "target": {
-                    "maximum": 5000000
-                  },
-                  "peak": {
-                    "maximum": 5000000
-                  }
-                }
+                "anyOf": [
+                  {"properties": {"target": {"type": "integer"}, "peak": {"type": "integer"}}},
+                  {"properties": {"target": {"type": "null"}, "peak": {"type": "null"}}}
+                ]
               }
             }
           }
@@ -264,6 +260,9 @@
       },
       "else": {
         "properties": {
+          "training": {"properties": {"budget": {"properties": {
+            "target": {"type": "integer"}, "peak": {"type": "integer"}
+          }}}},
           "extensions": {"not": {"required": ["capture_color_adapter"]}}
         }
       }

@@ -69,6 +69,21 @@ class CaptureDensityTests(unittest.TestCase):
         self.assertTrue(torch.all(model.get_xyz[:, 2] == 0),
             'Capture children must stay in the supported tangent plane')
 
+    def test_repeated_surface_refinement_keeps_a_thin_plane_thin(self):
+        from gosmos_trainer.capture_density import tangent_split
+
+        model = self.make_model()
+        with torch.no_grad():
+            model._rotation.zero_()
+            model._rotation[:, 0] = 1
+            model._scaling[:] = torch.tensor([.08, .08, .002], device='cuda').log()
+        for generation in range(10):
+            tangent_split(model, torch.arange(len(model.get_xyz), device='cuda'))
+        sigma = model.get_scaling
+        self.assertTrue(torch.all(sigma[:, 2] < sigma[:, :2].amin(1)*.05),
+            'Refining a supported thin plane must not turn its descendants into normal-axis needles')
+        self.assertTrue(torch.all(model.get_xyz[:, 2] == 0))
+
     def test_corrupt_nonfinite_checkpoint_metadata_is_rejected(self):
         from gosmos_trainer.capture_density import CaptureAllocation
         allocation = CaptureAllocation(self.make_model())

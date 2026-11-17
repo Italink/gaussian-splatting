@@ -625,11 +625,14 @@ def _target_from_view(
             dtype=torch.float32,
         )
 
+    record = getattr(view, "record", None)
     return TargetMoments(
         color=chw(view.premultiplied_color),
         coverage=chw(view.coverage),
         inverse_depth=chw(view.premultiplied_inverse_depth),
         normal=chw(view.premultiplied_normal),
+        coverage_quantum=1.0/65535.0 if record is not None else 0.0,
+        inverse_depth_quantum=float(record.inverse_depth_scale)/65535.0 if record is not None else 0.0,
     )
 
 
@@ -648,6 +651,8 @@ def _move_target(
         normal=move(target.normal),
         boundary_mask=move(target.boundary_mask),
         depth_discontinuity_mask=move(target.depth_discontinuity_mask),
+        coverage_quantum=target.coverage_quantum,
+        inverse_depth_quantum=target.inverse_depth_quantum,
     )
 
 
@@ -825,6 +830,8 @@ class _TrainingTargetCache:
                 coverage=coverage,
                 inverse_depth=inverse_depth,
                 normal=normal,
+                coverage_quantum=unit,
+                inverse_depth_quantum=unit*packed.inverse_depth_scale,
             )
         target = self._targets[camera_index]
         if target.color.device == self._device:
@@ -2040,7 +2047,7 @@ def validate_standard_ply(path: Path, target: int, peak: int) -> int:
             "output_ply_invalid", "PLY is missing standard 3DGS attributes"
         )
     count = int(vertex.count)
-    if count < 1 or count > target or count > peak:
+    if count < 1 or (target is not None and count > target) or (peak is not None and count > peak):
         raise TrainingError(
             "budget_violation", "Output Gaussian count violates the Budget Envelope"
         )

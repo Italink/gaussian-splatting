@@ -20,7 +20,7 @@ from .training import (
 )
 from .capture_color import capture_target_cache, write_capture_ply
 
-CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v3"
+CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v4"
 SUPERVISION = {
     "schema": SCENE_SUPERVISION_PROFILE,
     "rgb_weight": 1.0, "coverage_weight": 0.5,
@@ -32,13 +32,18 @@ SUPERVISION = {
     "depth_normalization": "premultiplied-error-over-conditional-inverse-depth/v2",
     "concentration_weight": 0.1,
     "scale_prior_weight": 0.01,
+    "scale_prior_normalization": "absolute-spill-floor-bounded-normalization/v3",
+    "scale_prior_minimum_spill_mass": .001,
+    "minimum_normal_scale_fraction": 1e-7,
+    "position_step_reference": "frozen-tangent-footprint/v1",
+    "maximum_position_step_fraction": .05,
     "feature_lr": 0.005,
     "missing_geometry": "zero-moment-masked",
     "structural_similarity": "nonnegative-variance-cauchy-bounded-ssim/v1",
 }
 DENSITY = {
     "schema": SCENE_DENSITY_POLICY,
-    "allocation": "multi-view-supported-tangent-reallocation-prune-only-refinement/v2",
+    "allocation": "validated-pixel-surface-clone-cooldown-allocation/v3",
     "evidence_interval": 1,
     **CAPTURE_DENSITY_CONFIG,
     "maximum_initial_points": 500000,
@@ -124,7 +129,21 @@ def capture_loss(rendered: dict[str, Any], target: Any, torch: Any) -> Any:
 
 def capture_scale_prior(model: Any, evidence: Any, torch: Any) -> Any:
     growth = torch.relu((model._scaling - evidence.reference_log_scales).exp() - 2).square().mean(1)
-    return (growth * evidence.spill_weights).sum() / evidence.spill_weights.sum().clamp_min(1e-8)
+    return (growth*evidence.spill_weights).sum()/evidence.spill_weights.sum().clamp_min(SUPERVISION['scale_prior_minimum_spill_mass'])
+
+
+def capture_budget_limits(budget):
+    return tuple(math.inf if budget[key] is None else budget[key] for key in ('target', 'peak'))
+
+
+def capture_optimizer_step(model: Any, evidence: Any, torch: Any) -> None:
+    with torch.no_grad():
+        previous = model.get_xyz.detach().clone()
+        model.optimizer.step()
+        displacement = model.get_xyz - previous
+        limit = evidence.reference_log_scales[:, :2].amin(1).exp()*SUPERVISION['maximum_position_step_fraction']
+        factor = (limit/displacement.norm(dim=1).clamp_min(1e-12)).clamp_max(1)
+        model._xyz.copy_(previous+displacement*factor[:, None])
 
 
 def _densify_capture(model: Any, target: int, peak: int, torch: Any) -> tuple[int, int]:
@@ -186,7 +205,7 @@ def _restore(path: Path, model: Any, arguments: Any, compatibility: dict[str, An
     except Exception as error:
         raise TrainingError("checkpoint_invalid", f"Unable to restore Capture checkpoint: {error}") from error
     count = len(model.get_xyz)
-    if not 1 <= count <= min(compatibility["budget"]["target"], compatibility["budget"]["peak"]):
+    if not 1 <= count <= min(capture_budget_limits(compatibility['budget'])):
         raise TrainingError("checkpoint_invalid", "Capture checkpoint exceeds the Gaussian budget")
     parameters = (model._xyz, model._features_dc, model._features_rest, model._scaling, model._rotation, model._opacity)
     if any(not torch.isfinite(parameter).all() for parameter in parameters):
@@ -205,6 +224,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     from utils.graphics_utils import BasicPointCloud
 
     settings = document["training"]
+    target_limit, peak_limit = capture_budget_limits(settings['budget'])
     color_adapter = document.get('extensions', {}).get('capture_color_adapter')
     if dataset.schema != SCENE_DATASET_SCHEMA or dataset.surface is not None:
         raise TrainingError("dataset_incompatible", "Capture Training requires a scene Dataset without a source surface")
@@ -222,7 +242,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     resources = TrainingResourceCollector()
     resources.initialize(torch)
     pool = dataset.candidates
-    count = min(len(pool.positions), settings["budget"]["target"], settings["budget"]["peak"], DENSITY["maximum_initial_points"])
+    count = min(len(pool.positions), target_limit, peak_limit, DENSITY["maximum_initial_points"])
     indices = np.linspace(0, len(pool.positions) - 1, count, dtype=np.int64)
     positions = pool.positions[indices].astype(np.float32)
     extent = max(float(np.linalg.norm(np.ptp(positions, axis=0))), 0.01)
@@ -241,7 +261,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     if DENSITY['recolor_seeds'] or DENSITY['dense_initialization']:
         from .capture_initialization import initialize_capture
         pool, initialization = initialize_capture(dataset, targets, min(DENSITY['maximum_initial_points'],
-            settings['budget']['target'], settings['budget']['peak']), DENSITY['dense_initialization'], DENSITY['recolor_seeds'])
+            target_limit, peak_limit), DENSITY['dense_initialization'], DENSITY['recolor_seeds'])
         count = len(pool.positions)
         positions = pool.positions
         indices = np.arange(count)
@@ -266,7 +286,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     profile_fingerprint, density_fingerprint = sha256_json(supervision_identity), sha256_json(DENSITY)
     compatibility = _compatibility(document, dataset, profile_fingerprint, density_fingerprint, initialization)
     completed, final_loss = 0, 0.0
-    allocation = CaptureAllocation(model, DENSITY)
+    allocation = CaptureAllocation(model,DENSITY,cameras=cameras,targets=targets,pose_ids=pose_ids)
     sampler = CaptureSampler(train_indices, refinement_indices, settings['seed'], settings['fixed_updates'],
         SUPERVISION['geometry_replay_fraction'], SUPERVISION['detail_refinement_start_fraction'])
     runtime = {}
@@ -277,11 +297,11 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
             sampler.load_state_dict(runtime['sampler'])
             if len(allocation.ids) != len(model.get_xyz) or sum(sampler.usage.values()) != completed:
                 raise ValueError('Capture runtime rows or update counts do not match the model')
-            if ((allocation.birth > completed).any() or (allocation.last_pose >= len(pose_keys)).any()
+            if ((allocation.birth>completed).any() or (allocation.last_mutation>completed).any() or (allocation.last_pose>=len(pose_keys)).any()
                     or (allocation.last_geometry_support_pose >= len(pose_keys)).any()
                     or (allocation.last_spill_pose >= len(pose_keys)).any()):
                 raise ValueError('Capture checkpoint birth or pose metadata is invalid')
-            if (not len(model.get_xyz) <= runtime['peak_count'] <= settings['budget']['peak'] or
+            if (not len(model.get_xyz) <= runtime['peak_count'] <= peak_limit or
                     not math.isfinite(runtime['loss_ema']) or runtime['loss_ema'] < 0 or
                     any(not isinstance(value, int) or value < 0 for value in runtime['mutation_totals'].values())):
                 raise ValueError('Capture checkpoint diagnostics are invalid')
@@ -314,8 +334,9 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         rendered = render(cameras[camera_index], model, pipeline, background, geometry_moments=True,
             attribution_mask=(target.coverage == 0).float() if update % DENSITY['evidence_interval'] == 0 else None)
         loss, components = capture_loss_components(rendered, target, torch)
-        components['scale_prior'] = SUPERVISION['scale_prior_weight'] * capture_scale_prior(model, allocation.scale_evidence(), torch)
-        loss = loss + components['scale_prior']
+        scale_evidence = allocation.scale_evidence()
+        components['scale_prior'] = SUPERVISION['scale_prior_weight']*capture_scale_prior(model,scale_evidence,torch)
+        loss = loss+components['scale_prior']
         if not torch.isfinite(loss).item():
             raise TrainingError("training_nonfinite", "Capture Training produced a non-finite loss")
         loss.backward()
@@ -324,7 +345,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
                 raise TrainingError("training_nonfinite", "Capture Training produced a non-finite gradient")
         with torch.no_grad():
             geometry_score = float(torch.stack([value.detach() for name, value in components.items()
-                if name in {'coverage', 'free_space', 'depth', 'normal'}]).sum())
+                if name in {'coverage','free_space','depth','normal'}]).sum())
             sampler.observe(camera_index, geometry_score)
             if update % DENSITY['evidence_interval'] == 0:
                 allocation.observe(model, rendered, target, cameras[camera_index], pose_ids[camera_index])
@@ -332,29 +353,33 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
                 visible = rendered["radii"] > 0
                 model.max_radii2D[visible] = torch.maximum(model.max_radii2D[visible], rendered["radii"][visible].float())
                 model.add_densification_stats(rendered["viewspace_points"], visible)
-            model.optimizer.step()
+            capture_optimizer_step(model, scale_evidence, torch)
             model.optimizer.zero_grad(set_to_none=True)
-            model._scaling.clamp_(min=math.log(extent * 1.0e-5), max=math.log(extent))
+            model._scaling[:,:2].clamp_(min=math.log(extent*1e-5),max=math.log(extent))
+            model._scaling[:,2].clamp_(min=math.log(extent*SUPERVISION['minimum_normal_scale_fraction']),max=math.log(extent))
             model._opacity.clamp_(-12.0, 12.0)
             model._features_dc.clamp_(min=-0.5 / 0.28209479177387814)
             if (phase != 'bootstrap' and update % allocation_interval == 0
                     and update <= settings['fixed_updates'] - DENSITY['grace_updates']):
                 plan_started = time.perf_counter()
-                plan = allocation.plan(model, update, phase, settings['budget']['target'], settings['budget']['peak'])
-                plan_hash = sha256_json(dict(split=allocation.ids[plan.split].tolist(), prune=allocation.ids[plan.prune].tolist(),
-                    update=update, unmet=plan.unmet))
+                plan = allocation.plan(model, update, phase, target_limit, peak_limit)
+                plan_hash = sha256_json(dict(split=allocation.ids[plan.split].tolist(),clone=allocation.ids[plan.clone].tolist(),
+                    prune=allocation.ids[plan.prune].tolist(),
+                    surface=plan.surface['xyz'].tolist() if plan.surface is not None else [],update=update,unmet=plan.unmet))
                 plan_seconds = time.perf_counter() - plan_started
                 apply_started = time.perf_counter()
-                live_count = allocation.apply(model, plan, update, settings['budget']['target'], settings['budget']['peak'])
+                active_before = len(model.get_xyz)
+                live_count = allocation.apply(model, plan, update, target_limit, peak_limit)
                 apply_seconds = time.perf_counter() - apply_started
                 peak_count = max(peak_count, live_count)
                 count = len(model.get_xyz)
                 reasons = dict(plan.reason_counts, unmet_demand=plan.unmet)
                 for reason, value in reasons.items():
                     mutation_totals[reason] = mutation_totals.get(reason, 0) + value
-                writer.emit('density', dict(cycle=update, phase=phase, active_before=count - len(plan.split) + len(plan.prune),
-                    active_after=count, peak=live_count, plan_sha256=plan_hash, ordinary_mutations=len(plan.split) + len(plan.prune),
-                    mandatory_mutations=0, saturation=plan.unmet > 0, reason_counts=reasons, snapshot_seconds=0., aggregate_seconds=0.,
+                writer.emit('density', dict(cycle=update, phase=phase, active_before=active_before,
+                    active_after=count,peak=live_count,plan_sha256=plan_hash,
+                    ordinary_mutations=len(plan.split)+len(plan.clone)+len(plan.prune)+reasons['validated_surface_reseed'],
+                    mandatory_mutations=0,saturation=reasons['budget_limited_demand']>0,reason_counts=reasons,snapshot_seconds=0.,aggregate_seconds=0.,
                     window_seconds=0., plan_seconds=plan_seconds, apply_seconds=apply_seconds))
         final_loss = float(loss.detach())
         loss_ema = final_loss if update == 1 else .9 * loss_ema + .1 * final_loss
@@ -403,6 +428,9 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         "density_fingerprint": density_fingerprint, "initialization": initialization,
         "mutation_totals": mutation_totals,
         "allocation_evidence": {
+            "surface_observed_cameras": len(allocation.surface.view_observations),
+            "surface_sampling_draws": sum(1+(visits-1)//DENSITY['surface_observe_interval']
+                for visits in allocation.surface.view_observations.values()),
             "scope": "recent decayed multi-view evidence; contribution is not reconstruction utility",
             "observed_gaussians": int((allocation.state['observations'] > 0).sum()),
             "geometry_supported_gaussians": int((allocation.state['geometry_support'] >= DENSITY['minimum_support']).sum()),

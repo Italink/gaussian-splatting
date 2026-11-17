@@ -137,6 +137,8 @@ class TargetMoments:
     normal: Tensor
     boundary_mask: Tensor | None = None
     depth_discontinuity_mask: Tensor | None = None
+    coverage_quantum: float = 0.0
+    inverse_depth_quantum: float = 0.0
 
 
 @dataclass(frozen=True)

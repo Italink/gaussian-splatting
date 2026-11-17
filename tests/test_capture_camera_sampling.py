@@ -212,6 +212,15 @@ class CaptureCameraSamplingTests(unittest.TestCase):
             self.assertEqual(result['camera_usage'], result2['camera_usage'])
             self.assertEqual(baseline['runtime']['sampler'], checkpoint2['runtime']['sampler'])
             self.assertTrue(torch.equal(baseline['runtime']['allocation']['ids'], checkpoint2['runtime']['allocation']['ids']))
+            surface_left=baseline['runtime']['allocation']['surface']
+            surface_right=checkpoint2['runtime']['allocation']['surface']
+            self.assertEqual(surface_left['recent_views'],surface_right['recent_views'])
+            self.assertEqual(surface_left['observations'],surface_right['observations'])
+            if surface_left['candidates'] is None:
+                self.assertIsNone(surface_right['candidates'])
+            else:
+                for name,value in surface_left['candidates'].items():
+                    self.assertTrue(torch.equal(value,surface_right['candidates'][name]))
             for left, right in zip(baseline['model'][1:10], checkpoint2['model'][1:10]):
                 self.assertTrue(torch.allclose(left, right, rtol=1e-6, atol=1e-7),
                     'Interrupted/resumed CUDA training must preserve the optimization trajectory')

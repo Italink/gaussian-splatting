@@ -294,12 +294,10 @@ def validate_request(
 
     budget = _require_mapping(training, "budget")
     _require_exact_fields(budget, {"target", "peak"}, "training.budget")
-    target = _require_integer(budget, "target", 1)
-    peak = _require_integer(budget, "peak", target)
-    if peak < target:
-        raise ContractError("invalid_field", "training.budget.peak must be >= target")
-    if dataset_schema == SCENE_DATASET_SCHEMA and peak > 5000000:
-        raise ContractError('invalid_field', 'Capture Training has a hard transient Gaussian limit of 5,000,000')
+    unbounded = dataset_schema == SCENE_DATASET_SCHEMA and budget['target'] is None and budget['peak'] is None
+    if not unbounded:
+        target = _require_integer(budget, "target", 1)
+        _require_integer(budget, "peak", target)
 
     resume = _require_mapping(document, "resume")
     _require_exact_fields(resume, {"checkpoint", "compatibility"}, "resume")
