@@ -188,6 +188,7 @@ class CaptureAllocation:
         return CaptureMutationPlan(split,donors,unmet,
             dict(persistent_geometry_conflict=len(donors),supported_tangent_split=len(split),
                 supported_tangent_clone=len(clone),validated_surface_reseed=surface_count,
+                validated_detail_reseed=int((surface['detail_residual'] > 0).sum()) if surface_count else 0,
                 surface_demand=surface_demand,budget_limited_demand=budget_limited,
                 phase_limited_demand=phase_limited,rate_limited_demand=rate_limited),surface,clone)
 

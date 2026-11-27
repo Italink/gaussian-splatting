@@ -5,13 +5,15 @@ import torch
 from utils.sh_utils import RGB2SH
 
 
-SURFACE_DEMAND_CONFIG = dict(surface_tile_pixels=16, surface_samples_per_view=1024,
-    surface_sampling_policy='per-camera-coverage-first-bounded-source-window/v4',
-    surface_seed_footprint='locally-validated-patch-footprint/v2',
+SURFACE_DEMAND_CONFIG = dict(surface_tile_pixels=16, surface_detail_tile_pixels=4,
+    surface_samples_per_view=2048, surface_edge_deficit=.045,
+    surface_sampling_policy='coverage-first-signed-detail-window/v5',
+    surface_seed_footprint='independent-coverage-and-detail-footprints/v3',
+    surface_detail_validation='nearby-captured-pose/v1', surface_detail_validation_views=4,
     surface_normal_scale_pixels=.05,
     surface_candidate_cells='footprint-level-voxel/v1',
     surface_depth_support='local-inverse-depth-interval-with-codec-quantum/v2',
-    surface_observe_interval=10, maximum_surface_candidates=8192, surface_validation_views=8,
+    surface_observe_interval=10, maximum_surface_candidates=16384, surface_validation_views=8,
     surface_depth_tolerance=.001, surface_coverage_deficit=.05, surface_rgb_residual=.08)
 
 
@@ -28,6 +30,47 @@ def depth_support_bounds(target, relative_precision):
     return minimum*(1-relative_precision),maximum*(1+relative_precision)
 
 
+def _missing_contrast(target, predicted, valid, inverse_depth):
+    """Only same-surface, directionally missing reference gradients request detail."""
+    score = torch.zeros_like(inverse_depth)
+    for axis in (1, 2):
+        first = [slice(None)] * 3
+        second = first.copy()
+        first[axis], second[axis] = slice(None, -1), slice(1, None)
+        first, second = tuple(first), tuple(second)
+        delta = target[second] - target[first]
+        recovered = (predicted[second] - predicted[first]) * delta.sign()
+        deficit = (delta.abs() - recovered.clamp_min_(0)).clamp_min_(0).mean(0, keepdim=True)
+        a, b = inverse_depth[first], inverse_depth[second]
+        same_surface = valid[first] & valid[second] & ((a - b).abs() <= torch.minimum(a, b) * .02)
+        deficit.mul_(same_surface)
+        score[first] = torch.maximum(score[first], deficit)
+        score[second] = torch.maximum(score[second], deficit)
+    return score
+
+
+def _tile_peak_pixels(score, tile):
+    _, height, width = score.shape
+    padded = torch.nn.functional.pad(score, (0, (-width) % tile, 0, (-height) % tile))
+    blocks = padded.unfold(1, tile, tile).unfold(2, tile, tile).reshape(-1, tile * tile)
+    values = blocks.amax(1)
+    axis = torch.arange(tile, device=score.device, dtype=score.dtype) - (tile - 1) * .5
+    distance = (axis[:, None].square() + axis[None, :].square()).flatten()
+    offsets = torch.where(blocks == values[:, None], distance[None], torch.inf).argmin(1)
+    cells = torch.nonzero(values > 0).flatten()
+    offsets = offsets[cells]
+    columns = (width + tile - 1) // tile
+    return ((cells // columns) * tile + offsets // tile) * width + (cells % columns) * tile + offsets % tile
+
+
+def _stratified_pixels(pixels, slots):
+    if slots <= 0:
+        return pixels[:0]
+    if len(pixels) <= slots:
+        return pixels
+    return pixels[torch.linspace(0, len(pixels) - 1, slots, device=pixels.device).long()]
+
+
 class CaptureSurfaceDemand:
     def __init__(self, cameras, targets, pose_ids, config):
         self.cameras, self.targets, self.pose_ids = cameras, targets, pose_ids
@@ -37,6 +80,7 @@ class CaptureSurfaceDemand:
         self.view_observations = {}
         self.sampled_views = []
         self.candidates = None
+        self._detail_witness_cache = {}
 
     @torch.no_grad()
     def observe(self, rendered, target, camera):
@@ -58,40 +102,25 @@ class CaptureSurfaceDemand:
         low_coverage = -pool(-coverage, 3, 1, 1)
         high_q, low_q = pool(q,3,1,1), -pool(-q,3,1,1)
         valid = (low_coverage>.99) & (q>0) & (normal_length>.5) & ((high_q-low_q)<q*.05)
-        coverage_score = torch.where(valid&(deficit>self.config['surface_coverage_deficit']),deficit,0)
-        detail_score = torch.where(valid&(residual>self.config['surface_rgb_residual']),residual,0)
+        missing = deficit > self.config['surface_coverage_deficit']
+        coverage_score = torch.where(valid & missing, deficit, 0)
         tile = self.config['surface_tile_pixels']
-        height,width = camera.image_height,camera.image_width
-        def tiles(image):
-            padded = torch.nn.functional.pad(image,(0,(-width)%tile,0,(-height)%tile))
-            return padded.unfold(1,tile,tile).unfold(2,tile,tile).reshape(-1,tile*tile)
-        coverage_blocks,detail_blocks = tiles(coverage_score),tiles(detail_score)
-        blocks = torch.where((coverage_blocks.amax(1)>0)[:,None],coverage_blocks,detail_blocks)
-        values = blocks.amax(1)
-        axis = torch.arange(tile,device=coverage.device,dtype=coverage.dtype)-(tile-1)*.5
-        center_distance = (axis[:,None].square()+axis[None,:].square()).flatten()
-        costs = torch.where(blocks==values[:,None],center_distance[None],torch.inf)
-        offsets = costs.argmin(1)
-        cells = torch.arange(len(values),device=coverage.device)
-        columns = (width+tile-1)//tile
-        pixels = ((cells//columns)*tile+offsets//tile)*width+(cells%columns)*tile+offsets%tile
-        keep = values>0
-        values, pixels = values[keep],pixels[keep]
         maximum = self.config['surface_samples_per_view']
-        if len(pixels)>maximum:
-            missing = coverage_score.flatten()[pixels]>0
-            coverage_rows = torch.nonzero(missing).flatten()
-            detail_rows = torch.nonzero(~missing).flatten()
-            def stratified(rows, slots):
-                if len(rows)<=slots:
-                    return rows
-                return rows[torch.linspace(0,len(rows)-1,slots,device=rows.device).long()]
-            coverage_rows = stratified(coverage_rows,maximum)
-            keep = torch.cat((coverage_rows,stratified(detail_rows,maximum-len(coverage_rows))))
-            values,pixels = values[keep],pixels[keep]
+        covered = _stratified_pixels(_tile_peak_pixels(coverage_score, tile), maximum)
+        edge_score = _missing_contrast(target.color, rendered['render'], valid & ~missing, q)
+        edge_score = torch.where(edge_score >= self.config['surface_edge_deficit'], edge_score, 0)
+        fine = _stratified_pixels(_tile_peak_pixels(edge_score, self.config['surface_detail_tile_pixels']),
+                                  maximum - len(covered))
+        coarse_score = torch.where(valid & ~missing & (edge_score == 0) &
+                                   (residual > self.config['surface_rgb_residual']), residual, 0)
+        coarse = _stratified_pixels(_tile_peak_pixels(coarse_score, tile), maximum - len(covered) - len(fine))
+        pixels = torch.cat((covered, fine, coarse))
+        detail = torch.zeros_like(pixels, dtype=torch.bool)
+        detail[len(covered):len(covered) + len(fine)] = True
         if not len(pixels):
             self._merge(None,index)
             return
+        height, width = camera.image_height, camera.image_width
         depth = q.flatten()[pixels].reciprocal()
         x = ((pixels%width+.5)*2/width-1)*math.tan(camera.FoVx/2)*depth
         y = ((pixels//width+.5)*2/height-1)*math.tan(camera.FoVy/2)*depth
@@ -113,16 +142,23 @@ class CaptureSurfaceDemand:
             supported &= (patch_q.amin(1)>0)&((patch_q.amax(1)-patch_q.amin(1))<q.flatten()[pixels]*.05)
             patch_normal = torch.nn.functional.normalize(target.normal.reshape(3,-1)[:,neighbors],dim=0)
             supported &= (patch_normal*center_normal[:,:,None]).sum(0).amin(1)>.8
+            # A flat surface can still carry texture that is smaller than its geometric patch.
+            if sigma_pixels > 1.:
+                supported &= ~detail
             footprint[supported] = sigma_pixels
         scale *= footprint
         incoming = dict(xyz=points[:,:3], normal=normals,
             color=(target.color.reshape(3,-1)[:,pixels].T/coverage.flatten()[pixels,None]),
             scale=scale[:,None],normal_scale=normal_scale[:,None],coverage_deficit=deficit.flatten()[pixels],
-            rgb_residual=residual.flatten()[pixels],origin_view=torch.full_like(pixels,index))
+            rgb_residual=residual.flatten()[pixels],
+            detail_residual=torch.where(detail, edge_score.flatten()[pixels], 0),
+            origin_view=torch.full_like(pixels,index))
         self._merge(incoming,index)
 
     def _priority_order(self,candidates,rows):
         rows = rows[torch.argsort(candidates['rgb_residual'][rows],descending=True,stable=True)]
+        details = candidates['detail_residual'][rows]
+        rows = rows[torch.argsort(details, descending=True, stable=True)]
         deficit = candidates['coverage_deficit'][rows]
         priority = torch.where(deficit>self.config['surface_coverage_deficit'],deficit,0)
         return rows[torch.argsort(priority,descending=True,stable=True)]
@@ -157,36 +193,86 @@ class CaptureSurfaceDemand:
         rows = torch.cat(retained)
         self.candidates = {key:value[rows] for key,value in merged.items()}
 
+    def _view_support(self, points, normals, index):
+        camera, target = self.cameras[index], self.targets.get(index)
+        projected = points @ camera.full_proj_transform
+        grid = (projected[:, :2] / projected[:, 3:].clamp_min(1e-8)).reshape(1, 1, -1, 2)
+
+        def sample(image):
+            return torch.nn.functional.grid_sample(image[None], grid, align_corners=False,
+                padding_mode='zeros')[0, :, 0].T
+
+        coverage = sample(target.coverage)[:, 0]
+        q = sample(target.inverse_depth)[:, 0] / coverage.clamp_min(1e-8)
+        lower, upper = depth_support_bounds(target, self.config['surface_depth_tolerance'])
+        lower, upper = sample(lower)[:, 0], sample(upper)[:, 0]
+        z = (points @ camera.world_view_transform)[:, 2]
+        normal = torch.nn.functional.normalize(sample(target.normal), dim=1) @ camera.world_view_transform[:3, :3].T
+        valid = (coverage > .99) & (q > 0) & (z > 0) & (grid.reshape(-1, 2).abs() < 1).all(1)
+        valid &= (z.reciprocal() >= lower) & (z.reciprocal() <= upper)
+        valid &= (normal * normals).sum(1).abs() > .8
+        return valid
+
     @torch.no_grad()
-    def supported_positions(self,xyz,normals):
-        support = torch.zeros(len(xyz),device=xyz.device,dtype=torch.long)
-        points = torch.cat((xyz,torch.ones_like(xyz[:,:1])),1)
+    def supported_positions(self, xyz, normals):
+        support = torch.zeros(len(xyz), device=xyz.device, dtype=torch.long)
+        points = torch.cat((xyz, torch.ones_like(xyz[:, :1])), 1)
         for index in self.recent_views:
-            camera,target = self.cameras[index],self.targets.get(index)
-            projected = points @ camera.full_proj_transform
-            grid = (projected[:,:2]/projected[:,3:].clamp_min(1e-8)).reshape(1,1,-1,2)
-            def sample(image):
-                return torch.nn.functional.grid_sample(image[None],grid,align_corners=False)[0,:,0].T
-            coverage = sample(target.coverage)[:,0]
-            q = sample(target.inverse_depth)[:,0]/coverage.clamp_min(1e-8)
-            lower,upper = depth_support_bounds(target,self.config['surface_depth_tolerance'])
-            lower,upper = sample(lower)[:,0],sample(upper)[:,0]
-            z = (points @ camera.world_view_transform)[:,2]
-            normal = sample(target.normal)
-            normal = torch.nn.functional.normalize(normal,dim=1) @ camera.world_view_transform[:3,:3].T
-            valid = (coverage>.99) & (q>0) & (z>0) & (grid.reshape(-1,2).abs()<1).all(1)
-            valid &= (z.reciprocal()>=lower)&(z.reciprocal()<=upper)
-            valid &= (normal*normals).sum(1).abs()>.8
-            support += valid
-        return support>=2
+            support += self._view_support(points, normals, index)
+        return support >= 2
+
+    def _detail_witnesses(self, origin):
+        if origin not in self._detail_witness_cache:
+            indices = sorted(self.pose_ids)
+            cameras = [self.cameras[i] for i in indices]
+            centers = torch.stack([c.camera_center for c in cameras])
+            directions = torch.stack([c.world_view_transform[:3, 2] for c in cameras])
+            source = indices.index(origin)
+            distance = (centers - centers[source]).norm(dim=1)
+            angles = 1. - directions @ directions[source]
+            cost = angles + .12 * distance / distance.median().clamp_min(1.)
+            ordered = cost.argsort(stable=True).tolist()
+            witnesses, seen = [], {self.pose_ids[origin]}
+            for rank in ordered:
+                i = indices[rank]
+                pose = self.pose_ids[i]
+                if pose in seen:
+                    continue
+                witnesses.append(i)
+                seen.add(pose)
+                if len(witnesses) >= self.config['surface_detail_validation_views']:
+                    break
+            self._detail_witness_cache[origin] = tuple(witnesses)
+        return self._detail_witness_cache[origin]
+
+    def _supported_detail(self, xyz, normals, origins):
+        accepted = torch.zeros(len(xyz), device=xyz.device, dtype=torch.bool)
+        points = torch.cat((xyz, torch.ones_like(xyz[:, :1])), 1)
+        for origin in torch.unique(origins).tolist():
+            rows = torch.nonzero(origins == origin).flatten()
+            rows = rows[self._view_support(points[rows], normals[rows], origin)]
+            for witness in self._detail_witnesses(origin):
+                if not len(rows):
+                    break
+                supported = self._view_support(points[rows], normals[rows], witness)
+                accepted[rows[supported]] = True
+                rows = rows[~supported]
+        return accepted
 
     @torch.no_grad()
     def propose(self, maximum):
-        if self.candidates is None or len(self.recent_views)<2 or maximum<1:
+        if self.candidates is None or maximum < 1:
             return None
         candidate = self.candidates
-        xyz = candidate['xyz']
-        rows = torch.nonzero(self.supported_positions(xyz,candidate['normal'])).flatten()
+        xyz, normals = candidate['xyz'], candidate['normal']
+        detail = candidate['detail_residual'] > 0
+        supported = torch.zeros_like(detail)
+        if detail.any():
+            supported[detail] = self._supported_detail(xyz[detail], normals[detail], candidate['origin_view'][detail])
+        coarse = ~detail
+        if len(self.recent_views) >= 2 and coarse.any():
+            supported[coarse] = self.supported_positions(xyz[coarse], normals[coarse])
+        rows = torch.nonzero(supported).flatten()
         if not len(rows):
             return None
         rows = self._priority_order(candidate,rows)
@@ -226,7 +312,8 @@ class CaptureSurfaceDemand:
                 or len({self.pose_ids[index] for index in sampled})!=len(sampled)):
             raise ValueError('Invalid Capture sampled-view demand window')
         if candidates is not None:
-            fields = dict(xyz=3,normal=3,color=3,scale=1,normal_scale=1,coverage_deficit=None,rgb_residual=None,origin_view=None)
+            fields = dict(xyz=3,normal=3,color=3,scale=1,normal_scale=1,coverage_deficit=None,rgb_residual=None,
+                          detail_residual=None,origin_view=None)
             count = len(candidates['xyz'])
             if (set(candidates)!=set(fields) or not 0<count<=self.config['maximum_surface_candidates']
                     or any(value.dtype!=(torch.int64 if key=='origin_view' else torch.float32) or not torch.isfinite(value).all()

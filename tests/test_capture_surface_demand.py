@@ -53,6 +53,57 @@ class CaptureSurfaceDemandTests(unittest.TestCase):
                     plan=allocation.plan(model,1000,'allocation',float('inf'),float('inf'))
                     self.assertEqual(len(plan.prune),0)
 
+    def test_fully_covered_strokes_request_subtile_surface_detail(self):
+        from gosmos_trainer.capture_density import CaptureAllocation
+        model, cameras, _ = self.fixture(offsets=(0., 4 * 2 / 48))
+        model.xyz_gradient_accum.zero_()
+        targets_by_view = []
+        for i, camera in enumerate(cameras):
+            coverage = torch.ones((1, 48, 64), device='cuda')
+            column = torch.arange(64, device='cuda') + 4 * i
+            color = (.5 + .06 * torch.where((column % 4) < 2, -1., 1.)).view(1, 1, 64).expand(3, 48, 64)
+            targets_by_view.append(SimpleNamespace(color=color, coverage=coverage,
+                inverse_depth=coverage*.5, normal=torch.cat((coverage*0, coverage*0, -coverage))))
+        targets = SimpleNamespace(get=targets_by_view.__getitem__)
+        allocation = CaptureAllocation(model, dict(maximum_round_growth_fraction=1.),
+                                       cameras=cameras, targets=targets, pose_ids={0: 0, 1: 1})
+        prediction = dict(alpha=torch.ones_like(targets.get(0).coverage),
+                          render=torch.full_like(targets.get(0).color, .5))
+        one_pose = CaptureAllocation(model, cameras=cameras, targets=targets, pose_ids={0: 0})
+        one_pose.surface.observe(prediction, targets.get(0), cameras[0])
+        self.assertIsNone(one_pose.plan(model, 1000, 'allocation', float('inf'), float('inf')).surface,
+            'A stroke alone cannot bypass two distinct captured poses')
+        for index, camera in enumerate(cameras):
+            allocation.surface.observe(prediction, targets.get(index), camera)
+        plan = allocation.plan(model, 1000, 'allocation', float('inf'), float('inf'))
+        self.assertIsNotNone(plan.surface, 'An opaque, low-RGB-error stroke still needs fine surface capacity')
+        self.assertGreater(len(plan.surface['xyz']), 16,
+            'A billboard can require multiple independent placements within a coarse Coverage tile')
+        self.assertTrue(torch.allclose(plan.surface['xyz'][:, 2], torch.full_like(plan.surface['xyz'][:, 2], 2.)))
+        self.assertLessEqual(float(plan.surface['scale'].max()), 2 / 48 + 1e-6,
+            'Texture detail must not inherit the broad planar Coverage footprint')
+
+    def test_fine_strokes_use_an_overlapping_capture_not_an_unrelated_recent_view(self):
+        from gosmos_trainer.capture_density import CaptureAllocation
+        model, cameras, _ = self.fixture(offsets=(0., 4 * 2 / 48, 2.))
+        model.xyz_gradient_accum.zero_()
+        views = []
+        for i in range(3):
+            coverage = torch.full((1, 48, 64), float(i < 2), device='cuda')
+            column = torch.arange(64, device='cuda') + 4 * i
+            color = (.5 + .06 * torch.where((column % 4) < 2, -1., 1.)).view(1, 1, 64).expand(3, 48, 64)
+            views.append(SimpleNamespace(color=color*coverage, coverage=coverage,
+                inverse_depth=coverage*.5, normal=torch.cat((coverage*0, coverage*0, -coverage))))
+        targets = SimpleNamespace(get=views.__getitem__)
+        allocation = CaptureAllocation(model, cameras=cameras, targets=targets, pose_ids={0: 0, 1: 1, 2: 2})
+        for i in (0, 2):
+            allocation.surface.observe(dict(alpha=views[i].coverage, render=torch.full_like(views[i].color, .5)),
+                                       views[i], cameras[i])
+        plan = allocation.plan(model, 1000, 'allocation', float('inf'), float('inf'))
+        self.assertIsNotNone(plan.surface,
+            'Capture depth already available in an overlap witness remains valid even if not recently sampled by SGD')
+        self.assertGreater(len(plan.surface['xyz']), 0)
+
     def test_depth_bounds_include_coverage_and_inverse_depth_quantization(self):
         from gosmos_trainer.capture_surface_demand import depth_support_bounds
         target=SimpleNamespace(coverage=torch.ones((1,3,3),device='cuda'),
