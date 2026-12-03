@@ -579,6 +579,26 @@ class TrainingHotPathTests(unittest.TestCase):
         np.testing.assert_allclose((0.3, 0.8), vectorized.pressure, atol=1.0e-7)
         np.testing.assert_allclose((6.0, 10.0), vectorized.projected_footprint, atol=1.0e-7)
 
+    def test_density_averages_exclude_projected_but_occluded_gaussians(self):
+        accumulator = _DensityEvidenceAccumulator(torch)
+        accumulator.add(_evidence_result([True, True], [2., 0.], [4., 20.], [.2, 0.], 1.), 0)
+        accumulator.add(_evidence_result([True, True], [0., 0.], [100., 30.], [0., 0.], 1.), 1)
+        metadata = (_metadata((0., 0., 0.)), _metadata((1., 0., 0.)))
+
+        compact = accumulator.aggregate_compact(metadata)
+        self.assertEqual(compact.view_count, 2, 'Occlusion is a valid evidence-window view, not a Gaussian observation')
+        np.testing.assert_allclose(compact.pressure, [.2, 0.], atol=1.e-7,
+                                   err_msg='Zero-contribution projections must not dilute Exact Geometry pressure')
+        np.testing.assert_allclose(compact.contribution, [2., 0.])
+        np.testing.assert_allclose(compact.projected_footprint, [4., 0.])
+
+        typed = accumulator.aggregate(metadata)
+        self.assertEqual(typed[0].view_count, 2)
+        for i, evidence in enumerate(typed):
+            self.assertAlmostEqual(evidence.channel('optimization_pressure').value, compact.pressure[i])
+            self.assertAlmostEqual(evidence.contribution, compact.contribution[i])
+            self.assertAlmostEqual(evidence.projected_footprint, compact.projected_footprint[i])
+
     def test_density_safety_persistence_survives_window_clear_and_resume(self):
         metadata = (_metadata((0., 0., 0.)), _metadata((1., 0., 0.)))
         accumulator = _DensityEvidenceAccumulator(torch)

@@ -7,9 +7,10 @@ from utils.sh_utils import RGB2SH
 
 SURFACE_DEMAND_CONFIG = dict(surface_tile_pixels=16, surface_detail_tile_pixels=4,
     surface_samples_per_view=2048, surface_edge_deficit=.045,
-    surface_sampling_policy='coverage-first-signed-detail-window/v5',
+    surface_sampling_policy='coverage-first-pending-owners/v6',
     surface_seed_footprint='independent-coverage-and-detail-footprints/v3',
-    surface_detail_validation='nearby-captured-pose/v1', surface_detail_validation_views=4,
+    surface_detail_validation='first-hit-with-bounded-overlap-fallback/v3', surface_detail_validation_views=4,
+    surface_detail_overlap_fallback_views=4, surface_detail_projection_samples=256,
     surface_normal_scale_pixels=.05,
     surface_candidate_cells='footprint-level-voxel/v1',
     surface_depth_support='local-inverse-depth-interval-with-codec-quantum/v2',
@@ -78,9 +79,12 @@ class CaptureSurfaceDemand:
         self.recent_views = []
         self.observations = 0
         self.view_observations = {}
-        self.sampled_views = []
+        self.pending_views = []
+        self.pending_overflow_observations = 0
         self.candidates = None
         self._detail_witness_cache = {}
+        self._detail_camera_geometry = None
+        self._mutation_camera_center_ids = None
 
     @torch.no_grad()
     def observe(self, rendered, target, camera):
@@ -164,34 +168,27 @@ class CaptureSurfaceDemand:
         return rows[torch.argsort(priority,descending=True,stable=True)]
 
     def _merge(self,incoming,index):
+        if incoming is None:
+            return
         maximum = self.config['maximum_surface_candidates']
-        history = min(self.config['surface_validation_views'],maximum)
-        self.sampled_views = [view for view in self.sampled_views if self.pose_ids[view]!=self.pose_ids[index]]
-        self.sampled_views.append(index)
-        self.sampled_views = self.sampled_views[-history:]
+        owners = [view for view in self.pending_views if view != index]
+        if len(owners) >= maximum:
+            self.pending_overflow_observations += 1
+            return
+        self.pending_views = [*owners, index]
+        quota = maximum // len(self.pending_views)
         previous = self.candidates
         if previous is not None:
             origins = previous['origin_view']
-            allowed = torch.tensor(self.sampled_views,device=origins.device)
-            keep = (origins[:,None]==allowed[None]).any(1)
-            keep &= origins!=index
-            previous = {key:value[keep] for key,value in previous.items()}
-        if incoming is None:
-            merged = previous
-        elif previous is None:
-            merged = incoming
-        else:
-            merged = {key:torch.cat((previous[key],value)) for key,value in incoming.items()}
-        if merged is None or not len(merged['xyz']):
-            self.candidates = None
-            return
-        quota = max(1,maximum//len(self.sampled_views))
-        retained = []
-        for view in self.sampled_views:
-            rows = torch.nonzero(merged['origin_view']==view).flatten()
-            retained.append(self._priority_order(merged,rows)[:quota])
-        rows = torch.cat(retained)
-        self.candidates = {key:value[rows] for key,value in merged.items()}
+            _, sizes = torch.unique_consecutive(origins, return_counts=True)
+            first = torch.repeat_interleave(sizes.cumsum(0) - sizes, sizes, output_size=len(origins))
+            within_owner = torch.arange(len(origins), device=origins.device) - first
+            keep = (origins != index) & (within_owner < quota)
+        rows = torch.arange(len(incoming['xyz']), device=incoming['xyz'].device)
+        rows = self._priority_order(incoming, rows)[:quota]
+        self.candidates = ({key: value[rows] for key, value in incoming.items()} if previous is None else
+                           {key: torch.cat((previous[key][keep], value[rows]))
+                            for key, value in incoming.items()})
 
     def _view_support(self, points, normals, index):
         camera, target = self.cameras[index], self.targets.get(index)
@@ -221,29 +218,121 @@ class CaptureSurfaceDemand:
             support += self._view_support(points, normals, index)
         return support >= 2
 
-    def _detail_witnesses(self, origin):
-        if origin not in self._detail_witness_cache:
-            indices = sorted(self.pose_ids)
+
+    def mutation_camera_center_ids(self):
+        if self._mutation_camera_center_ids is None:
+            indices = tuple(sorted(self.pose_ids))
+            by_view, unique = [-1] * len(self.cameras), {}
+            for index in indices:
+                center = self.cameras[index].capture_center_meters
+                key = tuple(round(value, 6) for value in center)
+                by_view[index] = unique.setdefault(key, len(unique))
+            self._mutation_camera_center_ids = tuple(by_view)
+        return self._mutation_camera_center_ids
+
+    @torch.no_grad()
+    def supported_mutation_positions(self, xyz, normals, parent_witnesses):
+        # Replay recent evidence first so the history shortlist cannot evict a valid witness.
+        points = torch.cat((xyz, torch.ones_like(xyz[:, :1])), 1)
+        support = torch.zeros(len(xyz), dtype=torch.int32, device=xyz.device)
+        centers = self.mutation_camera_center_ids()
+        hits_by_center = {}
+
+        def confirm(index):
+            rows = torch.nonzero(support < 2).flatten()
+            if not len(rows):
+                return
+            clip = points[rows] @ self.cameras[index].full_proj_transform
+            w = clip[:, 3]
+            rows = rows[(w > 0) & (clip[:, :2].abs() < w[:, None]).all(1)]
+            if not len(rows):
+                return
+            hits = rows[self._view_support(points[rows], normals[rows], index)]
+            center = centers[index]
+            if center not in hits_by_center:
+                hits_by_center[center] = torch.zeros_like(support, dtype=torch.bool)
+            confirmed = hits_by_center[center]
+            new = hits[~confirmed[hits]]
+            support[new] += 1
+            confirmed[new] = True
+
+        for index in self.recent_views:
+            confirm(index)
+        recent = support >= 2
+        budget = self.config['maximum_mutation_history_views']
+        if budget:
+            pending = parent_witnesses[~recent].reshape(-1).long()
+            pending = pending[pending >= 0]
+            if len(pending):
+                votes = torch.bincount(pending, minlength=len(self.cameras))
+                votes[self.recent_views] = 0
+                order = torch.argsort(votes, descending=True, stable=True)[:budget]
+                for index in order[votes[order] > 0].tolist():
+                    confirm(index)
+        accepted = support >= 2
+        return accepted, accepted & ~recent
+
+    def _detail_witness_search(self, origin):
+        if self._detail_camera_geometry is None:
+            indices = tuple(sorted(self.pose_ids))
             cameras = [self.cameras[i] for i in indices]
-            centers = torch.stack([c.camera_center for c in cameras])
-            directions = torch.stack([c.world_view_transform[:3, 2] for c in cameras])
-            source = indices.index(origin)
+            self._detail_camera_geometry = (
+                indices, {index: row for row, index in enumerate(indices)},
+                torch.stack([c.camera_center for c in cameras]),
+                torch.stack([c.world_view_transform[:3, 2] for c in cameras]),
+                torch.stack([c.full_proj_transform[:, (0, 1, 3)] for c in cameras]),
+            )
+        indices, index_to_row, centers, directions, _ = self._detail_camera_geometry
+        if origin not in self._detail_witness_cache:
+            source = index_to_row[origin]
             distance = (centers - centers[source]).norm(dim=1)
             angles = 1. - directions @ directions[source]
             cost = angles + .12 * distance / distance.median().clamp_min(1.)
-            ordered = cost.argsort(stable=True).tolist()
-            witnesses, seen = [], {self.pose_ids[origin]}
-            for rank in ordered:
-                i = indices[rank]
-                pose = self.pose_ids[i]
-                if pose in seen:
-                    continue
-                witnesses.append(i)
-                seen.add(pose)
-                if len(witnesses) >= self.config['surface_detail_validation_views']:
+            independent = distance > 1e-6
+            independent &= torch.tensor([self.pose_ids[i] != self.pose_ids[origin] for i in indices],
+                                        device=distance.device)
+            order = cost.argsort(stable=True)
+            ordered = order[independent[order]].tolist()
+            primary, seen = [], set()
+            for row in ordered:
+                if len(primary) >= self.config['surface_detail_validation_views']:
                     break
-            self._detail_witness_cache[origin] = tuple(witnesses)
+                index = indices[row]
+                pose = self.pose_ids[index]
+                if pose not in seen:
+                    primary.append(index)
+                    seen.add(pose)
+            fallback = torch.tensor([row for row in ordered if self.pose_ids[indices[row]] not in seen],
+                                    device=order.device, dtype=torch.long)
+            self._detail_witness_cache[origin] = tuple(primary), fallback
         return self._detail_witness_cache[origin]
+
+    def _overlap_witnesses(self, ordered, points):
+        maximum = self.config['surface_detail_overlap_fallback_views']
+        if not len(ordered) or not len(points) or maximum <= 0:
+            return ()
+
+        indices, _, _, _, projection = self._detail_camera_geometry
+        samples = points[_stratified_pixels(torch.arange(len(points), device=points.device),
+                                            self.config['surface_detail_projection_samples'])]
+        counts = []
+        for batch in ordered.split(256):
+            clip = samples @ projection[batch]
+            w = clip[..., 2:3]
+            counts.append(((w[..., 0] > 0) & (clip[..., :2].abs() < w).all(dim=-1)).sum(dim=1))
+        counts = torch.cat(counts)
+        ranked = counts.argsort(descending=True, stable=True)
+        witnesses, seen = [], set()
+        for row in ordered[ranked[counts[ranked] > 0]].tolist():
+            index = indices[row]
+            pose = self.pose_ids[index]
+            if pose in seen:
+                continue
+            seen.add(pose)
+            witnesses.append(index)
+            if len(witnesses) >= maximum:
+                break
+        return tuple(witnesses)
 
     def _supported_detail(self, xyz, normals, origins):
         accepted = torch.zeros(len(xyz), device=xyz.device, dtype=torch.bool)
@@ -251,12 +340,25 @@ class CaptureSurfaceDemand:
         for origin in torch.unique(origins).tolist():
             rows = torch.nonzero(origins == origin).flatten()
             rows = rows[self._view_support(points[rows], normals[rows], origin)]
-            for witness in self._detail_witnesses(origin):
-                if not len(rows):
-                    break
-                supported = self._view_support(points[rows], normals[rows], witness)
-                accepted[rows[supported]] = True
-                rows = rows[~supported]
+            if not len(rows):
+                continue
+            primary, fallback = self._detail_witness_search(origin)
+
+            def confirm(rows, witnesses):
+                for witness in witnesses:
+                    if not len(rows):
+                        break
+                    clip = points[rows] @ self.cameras[witness].full_proj_transform
+                    inside = ((clip[:, 3] > 0) & (clip[:, :2].abs() < clip[:, 3:]).all(dim=1))
+                    eligible = rows[inside]
+                    if len(eligible):
+                        supported = self._view_support(points[eligible], normals[eligible], witness)
+                        accepted[eligible[supported]] = True
+                        rows = rows[~accepted[rows]]
+                return rows
+
+            rows = confirm(rows, primary)
+            confirm(rows, self._overlap_witnesses(fallback, points[rows]))
         return accepted
 
     @torch.no_grad()
@@ -289,15 +391,19 @@ class CaptureSurfaceDemand:
 
     def consume(self):
         self.candidates = None
+        self.pending_views = []
+        self.pending_overflow_observations = 0
 
     def state_dict(self):
         return dict(candidates=self.candidates,recent_views=self.recent_views,observations=self.observations,
-            view_observations=self.view_observations.copy(),sampled_views=self.sampled_views.copy())
+            view_observations=self.view_observations.copy(),pending_views=self.pending_views.copy(),
+            pending_overflow_observations=self.pending_overflow_observations)
 
     def load_state_dict(self,value):
         views,observations,candidates = value['recent_views'],value['observations'],value['candidates']
         visits = value['view_observations']
-        sampled = value['sampled_views']
+        pending = value['pending_views']
+        overflow = value['pending_overflow_observations']
         if (not isinstance(observations,int) or isinstance(observations,bool) or observations<0
                 or not isinstance(views,list) or len(views)>self.config['surface_validation_views']
                 or any(index not in self.pose_ids for index in views)
@@ -307,10 +413,12 @@ class CaptureSurfaceDemand:
                 or isinstance(count,bool) or not isinstance(count,int) or count<1 for index,count in visits.items())
                 or sum(visits.values())!=observations):
             raise ValueError('Invalid Capture per-camera surface evidence cadence')
-        if (not isinstance(sampled,list) or len(sampled)>min(self.config['surface_validation_views'],self.config['maximum_surface_candidates'])
-                or any(isinstance(index,bool) or index not in visits for index in sampled)
-                or len({self.pose_ids[index] for index in sampled})!=len(sampled)):
-            raise ValueError('Invalid Capture sampled-view demand window')
+        if (not isinstance(pending,list) or len(pending)>self.config['maximum_surface_candidates']
+                or any(isinstance(index,bool) or index not in visits for index in pending)
+                or len(set(pending))!=len(pending)
+                or isinstance(overflow,bool) or not isinstance(overflow,int) or not 0<=overflow<=observations
+                or (candidates is None) != (not pending)):
+            raise ValueError('Invalid Capture pending surface demand')
         if candidates is not None:
             fields = dict(xyz=3,normal=3,color=3,scale=1,normal_scale=1,coverage_deficit=None,rgb_residual=None,
                           detail_residual=None,origin_view=None)
@@ -321,11 +429,13 @@ class CaptureSurfaceDemand:
                         for key,value in candidates.items()) or (candidates['scale']<=0).any()
                     or (candidates['normal_scale']<=0).any()):
                 raise ValueError('Invalid Capture surface demand candidates')
-            if any(index not in sampled for index in candidates['origin_view'].tolist()):
-                raise ValueError('Capture candidate origin is outside the bounded sampled-view window')
+            owners, sizes = torch.unique_consecutive(candidates['origin_view'], return_counts=True)
+            if (owners.tolist()!=pending or (sizes>self.config['maximum_surface_candidates']//len(pending)).any()):
+                raise ValueError('Capture candidate origin is outside its pending allocation quota')
         self.candidates,self.recent_views,self.observations = candidates,views,observations
         self.view_observations = visits.copy()
-        self.sampled_views = sampled.copy()
+        self.pending_views = pending.copy()
+        self.pending_overflow_observations = overflow
 
 
 def surface_parameters(proposal,model):

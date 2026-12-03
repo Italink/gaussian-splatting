@@ -35,13 +35,14 @@ def initialize_capture(dataset, targets, maximum_points=65536, dense_candidates=
             colors = torch.cat((colors, torch.full((len(positions) - len(colors), 3), .5, device='cuda')))
     total_color = torch.zeros_like(positions)
     observations = torch.zeros(len(positions), device='cuda')
-    distinct_support = torch.zeros_like(observations)
-    last_pose = torch.full((len(positions),), -1, device='cuda', dtype=torch.long)
-    pose_keys = {}
+    # Two rotations about one optical center do not supply geometric parallax.
+    first_station = torch.full((len(positions),), -1, device=positions.device, dtype=torch.long)
+    supported = torch.zeros(len(positions), device=positions.device, dtype=torch.bool)
+    stations = {}
     for index in train_indices:
         target, camera = targets.get(index), dataset.cameras[index]
-        key = (camera.center_training_meters.tobytes(), camera.rotation_rows.tobytes())
-        pose = pose_keys.setdefault(key, len(pose_keys))
+        station_key = tuple(float(value) for value in camera.center_training_meters)
+        station = stations.setdefault(station_key, len(stations))
         rotation = torch.as_tensor(camera.rotation_rows.copy(), dtype=torch.float32, device='cuda')
         translation = torch.as_tensor(camera.translation.copy(), dtype=torch.float32, device='cuda')
         projected = positions @ rotation.T + translation
@@ -58,9 +59,9 @@ def initialize_capture(dataset, targets, maximum_points=65536, dense_candidates=
         rows, x, y, coverage = rows[valid], x[valid], y[valid], coverage[valid]
         total_color[rows] += target.color[:, y, x].T / coverage[:, None]
         observations[rows] += 1
-        distinct_support[rows] += last_pose[rows] != pose
-        last_pose[rows] = pose
-    supported = distinct_support >= 2
+        first = first_station[rows]
+        supported[rows] |= (first >= 0) & (first != station)
+        first_station[rows] = torch.where(first < 0, station, first)
     if recolor:
         colors[supported] = total_color[supported] / observations[supported, None]
     if dense_candidates:
@@ -82,5 +83,5 @@ def initialize_capture(dataset, targets, maximum_points=65536, dense_candidates=
     else:
         indices = torch.linspace(0, len(positions) - 1, count, device='cuda').long()
     return SimpleNamespace(positions=positions[indices].cpu().numpy(), colors=colors[indices].cpu().numpy(),
-        normals=normals[indices].cpu().numpy()), dict(strategy='MultiViewDepthValidatedCapture/v1',
+        normals=normals[indices].cpu().numpy()), dict(strategy='DistinctStationDepthValidatedCapture/v2',
         dense_candidates=dense_candidates, recolor=recolor, supported_candidates=int(supported.sum()), gaussians=count)

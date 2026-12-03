@@ -104,6 +104,63 @@ class CaptureSurfaceDemandTests(unittest.TestCase):
             'Capture depth already available in an overlap witness remains valid even if not recently sampled by SGD')
         self.assertGreater(len(plan.surface['xyz']), 0)
 
+    def test_detail_can_use_a_witness_beyond_four_nearby_nonoverlapping_captures(self):
+        from gosmos_trainer.capture_density import CAPTURE_DENSITY_CONFIG
+        from gosmos_trainer.capture_surface_demand import CaptureSurfaceDemand
+        from gosmos_trainer.training import _build_render_cameras
+
+        offsets = (0., .08, .10, .12, .14, -.55)
+        cameras = _build_render_cameras(SimpleNamespace(cameras=tuple(
+            SimpleNamespace(index=i, width=64, height=48, fx=focal, fy=focal, cx=32., cy=24.,
+                            rotation_rows=np.eye(3), translation=np.array([-x, 0., 0.]),
+                            center_training_meters=np.array([x, 0., 0.]))
+            for i, (x, focal) in enumerate(zip(offsets, (48., 800., 800., 800., 800., 48.)))
+        )), 2., torch)
+        coverage = torch.ones((1, 48, 64), device='cuda')
+        strokes = torch.full((3, 48, 64), .5, device='cuda')
+        strokes[:, :, 8:24:2] = .35
+        captured = tuple(SimpleNamespace(
+            color=strokes, coverage=coverage, inverse_depth=coverage*.5,
+            normal=torch.cat((coverage*0, coverage*0, -coverage))
+        ) for _ in cameras)
+        targets = SimpleNamespace(get=captured.__getitem__)
+        pose_ids = {i: i for i in range(len(cameras))}
+        demand = CaptureSurfaceDemand(cameras, targets, pose_ids, CAPTURE_DENSITY_CONFIG)
+        demand.observe(dict(alpha=coverage, render=torch.full_like(strokes, .5)), captured[0], cameras[0])
+
+        proposal = demand.propose(64)
+        self.assertIsNotNone(proposal, 'Nearby cameras looking elsewhere must not use up the witness budget')
+        self.assertTrue((proposal['detail_residual'] > 0).all())
+        self.assertTrue((proposal['xyz'][:, 0] < -.25).all(), 'Only the captured left-hand strokes request detail')
+        captured[-1].inverse_depth = coverage
+        self.assertIsNone(demand.propose(64), 'Projecting onto an occluder cannot establish geometry support')
+
+    def test_broad_frusta_behind_occluders_do_not_displace_a_valid_detail_witness(self):
+        from gosmos_trainer.capture_density import CAPTURE_DENSITY_CONFIG
+        from gosmos_trainer.capture_surface_demand import CaptureSurfaceDemand
+        from gosmos_trainer.training import _build_render_cameras
+
+        offsets = (0., -.42, .55, .57, .59, .61)
+        cameras = _build_render_cameras(SimpleNamespace(cameras=tuple(
+            SimpleNamespace(index=i, width=64, height=48, fx=focal, fy=focal, cx=32., cy=24.,
+                            rotation_rows=np.eye(3), translation=np.array([-x, 0., 0.]),
+                            center_training_meters=np.array([x, 0., 0.]))
+            for i, (x, focal) in enumerate(zip(offsets, (48., 250., 22., 22., 22., 22.)))
+        )), 2., torch)
+        coverage = torch.ones((1, 48, 64), device='cuda')
+        strokes = torch.full((3, 48, 64), .5, device='cuda')
+        strokes[:, :, 8:24:2] = .35
+        frames = tuple(SimpleNamespace(color=strokes, coverage=coverage, inverse_depth=coverage*(.5 if i<2 else 1.),
+                                       normal=torch.cat((coverage*0, coverage*0, -coverage)))
+                       for i in range(len(cameras)))
+        demand = CaptureSurfaceDemand(cameras, SimpleNamespace(get=frames.__getitem__),
+                                      {i:i for i in range(len(cameras))}, CAPTURE_DENSITY_CONFIG)
+        demand.observe(dict(alpha=coverage, render=torch.full_like(strokes, .5)), frames[0], cameras[0])
+
+        proposal = demand.propose(64)
+        self.assertIsNotNone(proposal, 'A narrower valid witness is not replaceable by broad occluded projections')
+        self.assertTrue((proposal['xyz'][:, 0] < -.25).all())
+
     def test_depth_bounds_include_coverage_and_inverse_depth_quantization(self):
         from gosmos_trainer.capture_surface_demand import depth_support_bounds
         target=SimpleNamespace(coverage=torch.ones((1,3,3),device='cuda'),
@@ -300,6 +357,59 @@ class CaptureSurfaceDemandTests(unittest.TestCase):
             'A camera with missing surface cannot be skipped by a global periodic evidence cadence')
         self.assertGreater(len(proposal['xyz']),0)
 
+    def test_detail_waits_for_allocation_across_unrelated_empty_observations(self):
+        from gosmos_trainer.capture_density import CAPTURE_DENSITY_CONFIG
+        from gosmos_trainer.capture_surface_demand import CaptureSurfaceDemand
+
+        _, cameras, _ = self.fixture(offsets=tuple(i*.02 for i in range(10)))
+        coverage = torch.ones((1, 48, 64), device='cuda')
+        strokes = torch.full((3, 48, 64), .5, device='cuda')
+        strokes[:, :, 8:24:2] = .35
+        target = SimpleNamespace(color=strokes, coverage=coverage, inverse_depth=coverage*.5,
+                                 normal=torch.cat((coverage*0, coverage*0, -coverage)))
+        demand = CaptureSurfaceDemand(cameras, SimpleNamespace(get=lambda _:target),
+                                      {i:i for i in range(len(cameras))}, CAPTURE_DENSITY_CONFIG)
+        demand.observe(dict(alpha=coverage, render=torch.full_like(strokes, .5)), target, cameras[0])
+        for camera in cameras[1:]:
+            demand.observe(dict(alpha=coverage, render=strokes), target, camera)
+
+        proposal = demand.propose(64)
+        self.assertIsNotNone(proposal, 'Other views without Surface Demand cannot evict pending detail')
+        self.assertTrue((proposal['origin_view'] == cameras[0].uid).all())
+        demand.consume()
+        self.assertIsNone(demand.propose(64), 'A completed allocation must not replay the same pending detail')
+
+    def test_bounded_pending_owners_keep_a_review_slot_until_allocation_even_at_finite_budget(self):
+        from gosmos_trainer.capture_density import CaptureAllocation
+
+        model, cameras, _ = self.fixture(offsets=(0., .02, .04, .06))
+        coverage = torch.ones((1, 48, 64), device='cuda')
+        frames = []
+        for index in range(len(cameras)):
+            color = torch.full((3, 48, 64), .5, device='cuda')
+            column = 8 + 12*index
+            color[:, :, column:column+3] = .35
+            frames.append(SimpleNamespace(color=color, coverage=coverage, inverse_depth=coverage*.5,
+                                          normal=torch.cat((coverage*0, coverage*0, -coverage))))
+        allocation = CaptureAllocation(model, dict(maximum_surface_candidates=3), cameras=cameras,
+                                       targets=SimpleNamespace(get=frames.__getitem__),
+                                       pose_ids={i:i for i in range(len(cameras))})
+        for index, camera in enumerate(cameras):
+            allocation.surface.observe(dict(alpha=coverage, render=torch.full_like(frames[index].color, .5)),
+                                       frames[index], camera)
+        accepted = allocation.surface.propose(16)
+        self.assertIsNotNone(accepted)
+        self.assertCountEqual(accepted['origin_view'].tolist(), [0, 1, 2])
+
+        count = len(model.get_xyz)
+        plan = allocation.plan(model, 1000, 'allocation', count, count)
+        self.assertIsNone(plan.surface)
+        self.assertEqual(plan.reason_counts['surface_admission_limited_observations'], 1)
+        self.assertEqual(plan.reason_counts['budget_limited_demand'], 3)
+        allocation.apply(model, plan, 1000, count, count)
+        self.assertEqual(len(model.get_xyz), count)
+        self.assertIsNone(allocation.surface.propose(16), 'Reviewed demands must not replay a saturated cycle')
+
     def test_partial_coverage_does_not_turn_a_close_layer_into_an_occlusion_donor(self):
         from gosmos_trainer.capture_density import CaptureAllocation
         model,cameras,targets=self.fixture()
@@ -402,6 +512,81 @@ class CaptureSurfaceDemandTests(unittest.TestCase):
         cooldown=allocation.plan(model,1100,'allocation',float('inf'),float('inf'))
         self.assertTrue(cloned_parent_ids.isdisjoint(allocation.ids[cooldown.clone].tolist()),
             'A preserved parent must respect mutation cooldown')
+
+    def test_mutation_revalidates_the_parent_witnesses_after_unrelated_draws(self):
+        from gosmos_trainer.capture_density import CaptureAllocation
+        from gosmos_trainer.training import _pipeline_arguments
+        from gaussian_renderer import render
+
+        offsets = (0., .02, *[float(n) for n in range(5, 13)])
+        pose_ids = {i: i for i in range(len(offsets))}
+        for kind, split_radius in (('split', 2.), ('clone', 100.)):
+            with self.subTest(kind=kind):
+                model, cameras, common = self.fixture(offsets=offsets)
+                captures = [SimpleNamespace(**vars(common.get(i))) for i in range(len(cameras))]
+                targets = SimpleNamespace(get=captures.__getitem__)
+                config = dict(minimum_split_radius=split_radius, surface_coverage_deficit=2.,
+                              surface_rgb_residual=2., surface_edge_deficit=2.)
+                allocation = CaptureAllocation(model, config, cameras=cameras, targets=targets, pose_ids=pose_ids)
+                pipe, background = _pipeline_arguments(), torch.zeros(3, device='cuda')
+
+                def observe(i):
+                    target = targets.get(i)
+                    prediction = render(cameras[i], model, pipe, background, geometry_moments=True,
+                                        attribution_mask=(target.coverage == 0).float())
+                    allocation.observe(model, prediction, target, cameras[i], pose_ids[i])
+
+                observe(0)
+                observe(1)
+                baseline = allocation.plan(model, 1000, 'allocation', float('inf'), float('inf'))
+                self.assertGreater(len(getattr(baseline, kind)), 0, 'Both early captures support the new positions')
+                for i in range(2, len(cameras)):
+                    observe(i)
+                restored = CaptureAllocation(model, config, cameras=cameras, targets=targets, pose_ids=pose_ids)
+                restored.load_state_dict(allocation.state_dict())
+                after = restored.plan(model, 1000, 'allocation', float('inf'), float('inf'))
+                self.assertEqual(getattr(baseline, kind).tolist(), getattr(after, kind).tolist(),
+                    'Unrelated draws must not hide independently captured child geometry')
+                captures[1].inverse_depth = captures[1].coverage
+                occluded = restored.plan(model, 1000, 'allocation', float('inf'), float('inf'))
+                self.assertEqual(0, len(occluded.split) + len(occluded.clone),
+                    'Historical support for the parent does not certify a child behind the first hit')
+
+    def test_same_capture_center_does_not_count_twice_when_orientation_changes(self):
+        from gaussian_renderer import render
+        from gosmos_trainer.capture_density import CaptureAllocation
+        from gosmos_trainer.training import _build_render_cameras, _pipeline_arguments
+
+        model, _, targets = self.fixture()
+        origin = np.array([100.123456, 33.123456, 45.123456])
+        with torch.no_grad():
+            model._xyz.add_(torch.as_tensor(origin,dtype=torch.float32,device='cuda'))
+        descriptors = []
+        for i, (angle, offset) in enumerate(((0., 0.), (.21, 0.), (0., .02))):
+            c, s = np.cos(angle), np.sin(angle)
+            rotation = np.array([[c,-s,0.],[s,c,0.],[0.,0.,1.]])
+            center = origin + np.array([offset,0.,0.])
+            descriptors.append(SimpleNamespace(index=i,width=64,height=48,fx=48.,fy=48.,cx=32.,cy=24.,
+                rotation_rows=rotation,translation=-rotation@center,center_training_meters=center))
+        cameras = _build_render_cameras(SimpleNamespace(cameras=descriptors), 2., torch)
+        allocation = CaptureAllocation(model,dict(minimum_split_radius=2., surface_coverage_deficit=2.,
+            surface_rgb_residual=2., surface_edge_deficit=2.),cameras=cameras,targets=targets,pose_ids={i:i for i in range(3)})
+        pipe, background = _pipeline_arguments(), torch.zeros(3, device='cuda')
+
+        def observe(index):
+            target = targets.get(index)
+            frame = render(cameras[index],model,pipe,background,geometry_moments=True,
+                           attribution_mask=(target.coverage == 0).float())
+            allocation.observe(model,frame,target,cameras[index],index)
+
+        observe(0)
+        observe(1)
+        self.assertGreater(int((allocation.state['geometry_support'] >= 2).sum()),0,'The rolled views both saw the plane')
+        same_center = allocation.plan(model,1000,'allocation',float('inf'),float('inf'))
+        self.assertEqual(len(same_center.split),0,'Float32 inverse drift cannot create a second physical witness center')
+        observe(2)
+        distinct_centers = allocation.plan(model,1000,'allocation',float('inf'),float('inf'))
+        self.assertGreater(len(distinct_centers.split),0,'A second native capture center may certify the child geometry')
 
     def test_clone_cannot_step_from_a_supported_center_into_background(self):
         from gosmos_trainer.capture_density import CaptureAllocation

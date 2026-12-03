@@ -1108,6 +1108,7 @@ class SourceAwareDensityPolicy:
             {
                 "definition": asdict(definition),
                 "screen_gradient_threshold": SOURCE_SCREEN_GRADIENT_THRESHOLD,
+                "raster_observation": "positive-alpha-contribution/v1",
             }
         )
 

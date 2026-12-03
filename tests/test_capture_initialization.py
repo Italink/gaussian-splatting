@@ -55,3 +55,28 @@ class CaptureInitializationTests(unittest.TestCase):
             self.assertTrue(np.isfinite(dense.positions).all() and np.isfinite(dense.normals).all())
             self.assertTrue(np.any(np.all(np.isclose(dense.positions, dataset.candidates.positions[0], atol=1e-6), axis=1)),
                 'A denser initialization retains the original uncertainty seeds when the budget permits')
+
+    def test_rotating_at_one_optical_center_does_not_corroborate_a_seed(self):
+        self.assertTrue(torch.cuda.is_available(), 'CUDA is required')
+        source = np.array([[0.0, 0.0, 2.0]], dtype=np.float32)
+        pool = SimpleNamespace(positions=source, colors=np.full_like(source, .35),
+            normals=np.array([[0.0, 0.0, -1.0]], dtype=np.float32))
+        cameras, targets = [], []
+        for center_x, yaw in ((0.0, 0.0), (0.0, .10), (0.0, -.06), (.30, 0.0)):
+            center = np.array([center_x, 0.0, 0.0])
+            co, si = np.cos(yaw), np.sin(yaw)
+            rotation = np.array([[co, 0.0, si], [0.0, 1.0, 0.0], [-si, 0.0, co]])
+            camera = SimpleNamespace(center_training_meters=center, rotation_rows=rotation,
+                translation=-rotation @ center, width=9, height=9, fx=9., fy=9., cx=4.5, cy=4.5)
+            z = (rotation @ (source[0] - center))[2]
+            mask = torch.ones((1, 9, 9), device='cuda')
+            cameras.append(camera)
+            targets.append(SimpleNamespace(coverage=mask, inverse_depth=mask / z,
+                color=(.8 * mask).expand(3, -1, -1)))
+        for indices, expected in (((0, 1, 2, 1), 0), ((1, 3, 0), 1)):
+            dataset = SimpleNamespace(candidates=pool, cameras=cameras,
+                views_for_split=lambda _: tuple(SimpleNamespace(camera_index=i) for i in indices))
+            out, metadata = initialize_capture(dataset, SimpleNamespace(get=targets.__getitem__),
+                maximum_points=10, dense_candidates=False, recolor=True)
+            self.assertEqual(expected, metadata['supported_candidates'])
+            np.testing.assert_allclose(out.colors, .8 if expected else .35, atol=1.0e-6)

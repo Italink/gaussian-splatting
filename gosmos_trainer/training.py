@@ -599,6 +599,7 @@ def _build_render_cameras(
                 world_view_transform=world_view,
                 full_proj_transform=world_view @ projection,
                 camera_center=world_view.inverse()[3, :3],
+                capture_center_meters=tuple(float(value) for value in camera.center_training_meters),
             )
         )
     return tuple(result)
@@ -1569,6 +1570,21 @@ class _DensityEvidenceAccumulator:
             }
         )
 
+    def _raster_observation_means(self):
+        contribution = self._torch.stack(
+            [record["contribution"] for record in self._records]
+        )
+        projected = self._torch.stack([record["visibility"] for record in self._records])
+        weights = (projected & (contribution > 0)).to(contribution.dtype)
+        observations = weights.sum(dim=0).clamp_min(1.0)
+
+        def average(field):
+            values = self._torch.stack([record[field] for record in self._records])
+            return (values * weights).sum(dim=0) / observations
+
+        return ((contribution * weights).sum(dim=0) / observations,
+                average("projected_footprint"), average("pressure"))
+
     def aggregate(
         self, metadata: tuple[GaussianMetadata, ...]
     ) -> tuple[AggregatedGaussianEvidence, ...]:
@@ -1584,30 +1600,10 @@ class _DensityEvidenceAccumulator:
                     "density_state_invalid", "Density evidence row count changed"
                 )
 
-        visibility = self._torch.stack(
-            [record["visibility"] for record in self._records]
-        )
-        visible_weights = visibility.to(self._records[0]["contribution"].dtype)
-        visible_count = visible_weights.sum(dim=0).clamp_min(1.0)
-        contribution = (
-            self._torch.stack(
-                [record["contribution"] for record in self._records]
-            )
-            * visible_weights
-        ).sum(dim=0) / visible_count
-        footprint = (
-            self._torch.stack(
-                [record["projected_footprint"] for record in self._records]
-            )
-            * visible_weights
-        ).sum(dim=0) / visible_count
+        contribution, footprint, pressure = self._raster_observation_means()
         surface_distance = self._torch.stack(
             [record["surface_distance"] for record in self._records]
         ).mean(dim=0)
-        pressure = (
-            self._torch.stack([record["pressure"] for record in self._records])
-            * visible_weights
-        ).sum(dim=0) / visible_count
         hard_shell = self._torch.stack(
             [record["hard_shell_eligible"] for record in self._records]
         ).all(dim=0)
@@ -1686,27 +1682,7 @@ class _DensityEvidenceAccumulator:
                 raise TrainingError(
                     "density_state_invalid", "Density evidence row count changed"
                 )
-        visibility = self._torch.stack(
-            [record["visibility"] for record in self._records]
-        )
-        visible_weights = visibility.to(self._records[0]["contribution"].dtype)
-        visible_count = visible_weights.sum(dim=0).clamp_min(1.0)
-        contribution = (
-            self._torch.stack(
-                [record["contribution"] for record in self._records]
-            )
-            * visible_weights
-        ).sum(dim=0) / visible_count
-        footprint = (
-            self._torch.stack(
-                [record["projected_footprint"] for record in self._records]
-            )
-            * visible_weights
-        ).sum(dim=0) / visible_count
-        pressure = (
-            self._torch.stack([record["pressure"] for record in self._records])
-            * visible_weights
-        ).sum(dim=0) / visible_count
+        contribution, footprint, pressure = self._raster_observation_means()
         hard_shell = self._torch.stack([record["hard_shell_eligible"] for record in self._records]).all(dim=0)
         if current_hard_shell is not None:
             hard_shell = hard_shell & current_hard_shell

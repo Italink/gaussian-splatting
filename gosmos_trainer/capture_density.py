@@ -8,6 +8,7 @@ from utils.general_utils import build_rotation
 from .capture_surface_demand import CaptureSurfaceDemand, SURFACE_DEMAND_CONFIG, depth_support_bounds, surface_parameters
 
 CAPTURE_DENSITY_CONFIG = dict(gradient_threshold=.0002, minimum_support=2, grace_updates=200,
+    mutation_child_witnesses='bounded-native-center-parent-history-depth-normal/v2', maximum_mutation_history_views=8,
     split_normal_scaling='preserve-normal-to-minimum-tangent-ratio/v1',
     maximum_prune_fraction=.05, maximum_round_growth_fraction=.25,
     minimum_split_radius=6., minimum_coverage_demand=.002, minimum_rgb_demand=.01, free_space_fraction=.9,
@@ -30,6 +31,7 @@ class CaptureMutationPlan:
     reason_counts: dict
     surface: dict | None = None
     clone: torch.Tensor | None = None
+    surface_reviewed: bool = False
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,10 @@ class CaptureAllocation:
         self.minimum_log_scale = math.log(max(float(model.spatial_lr_scale), .01) * 1e-5)
         self.reference_log_scales = model._scaling.detach().clone().clamp_min(self.minimum_log_scale)
         self.surface = CaptureSurfaceDemand(cameras,targets,pose_ids,self.config) if cameras is not None else None
+        self.mutation_witness_views = torch.full((count, 2), -1, device=model.get_xyz.device, dtype=torch.int32)
+        if self.surface is not None:
+            self._mutation_center_ids = torch.tensor(self.surface.mutation_camera_center_ids(), dtype=torch.long,
+                                                      device=model.get_xyz.device)
 
     @torch.no_grad()
     def observe(self, model, rendered, target, camera, pose_id):
@@ -99,6 +105,15 @@ class CaptureAllocation:
         geometry_support &= self.last_geometry_support_pose != pose_id
         self.state['geometry_support'] += geometry_support
         self.last_geometry_support_pose[geometry_support] = pose_id
+        if self.surface is not None:
+            # Keep two independently positioned captures which actually saw this parent on its first surface.
+            history = self.mutation_witness_views[geometry_support]
+            previous = history[:, 0].long()
+            center = self._mutation_center_ids[camera.uid]
+            independent = (previous >= 0) & (self._mutation_center_ids[previous.clamp_min(0)] != center)
+            history[:, 1] = torch.where(independent, history[:, 0], history[:, 1])
+            history[:, 0] = camera.uid
+            self.mutation_witness_views[geometry_support] = history
         self.state['conflict'] += fresh & conflicting
         self.state['utility'] += torch.where(fresh, contribution, 0)
         free_pixels = (target.coverage == 0).sum().clamp_min(1)
@@ -138,25 +153,32 @@ class CaptureAllocation:
         demand &= self.state['depth'] / observed < .1
         small = self.state['radius']<self.config['minimum_split_radius']
         clone_rows = torch.nonzero(demand & small).flatten()
+        split_rows = torch.nonzero(demand & ~small).flatten()
+        history_validated = torch.zeros_like(demand)
         if self.surface is None:
             demand[clone_rows] = False
-        elif len(clone_rows):
-            proposed = model.get_xyz[clone_rows]+tangent_offset(model,clone_rows)
-            normals = build_rotation(model.get_rotation[clone_rows])[:,:,2]
-            demand[clone_rows] &= self.surface.supported_positions(proposed,normals)
-        split_rows = torch.nonzero(demand & ~small).flatten()
-        if self.surface is not None and len(split_rows):
-            offset = tangent_offset(model,split_rows)
-            centers = model.get_xyz[split_rows]
-            proposed = torch.cat((centers-offset,centers+offset))
-            normals = build_rotation(model.get_rotation[split_rows])[:,:,2].repeat(2,1)
-            supported = self.surface.supported_positions(proposed,normals).reshape(2,-1).all(0)
-            demand[split_rows] &= supported
+        elif len(clone_rows) or len(split_rows):
+            clone_count, split_count = len(clone_rows), len(split_rows)
+            parents = torch.cat((clone_rows, split_rows, split_rows))
+            offset = tangent_offset(model,parents)
+            offset[clone_count:clone_count+split_count].neg_()
+            proposed = model.get_xyz[parents] + offset
+            normals = build_rotation(model.get_rotation[parents])[:,:,2]
+            if phase == 'allocation':
+                supported, recovered = self.surface.supported_mutation_positions(
+                    proposed,normals,self.mutation_witness_views[parents])
+                history_validated[clone_rows] = recovered[:clone_count]
+                history_validated[split_rows] = recovered[clone_count:].reshape(2,split_count).any(0)
+            else:
+                supported = self.surface.supported_positions(proposed,normals)
+            demand[clone_rows] &= supported[:clone_count]
+            demand[split_rows] &= supported[clone_count:].reshape(2,split_count).all(0)
         eligible = torch.nonzero(demand).flatten()
         net_capacity = target - count + len(donors) if phase == 'allocation' else len(donors)
         round_capacity = max(1,int(count*self.config['maximum_round_growth_fraction']))
         surface_capacity = max(0,int(min(net_capacity,peak-count+len(donors),round_capacity)))
-        all_surface = self.surface.propose(self.config['maximum_surface_candidates']) if self.surface is not None else None
+        surface_reviewed = self.surface is not None and phase != 'bootstrap'
+        all_surface = self.surface.propose(self.config['maximum_surface_candidates']) if surface_reviewed else None
         surface_demand = len(all_surface['xyz']) if all_surface is not None else 0
         if phase=='bootstrap':
             surface_capacity = 0
@@ -188,9 +210,13 @@ class CaptureAllocation:
         return CaptureMutationPlan(split,donors,unmet,
             dict(persistent_geometry_conflict=len(donors),supported_tangent_split=len(split),
                 supported_tangent_clone=len(clone),validated_surface_reseed=surface_count,
+                parent_witness_tangent_split=int(history_validated[split].sum()),
+                parent_witness_tangent_clone=int(history_validated[clone].sum()),
                 validated_detail_reseed=int((surface['detail_residual'] > 0).sum()) if surface_count else 0,
                 surface_demand=surface_demand,budget_limited_demand=budget_limited,
-                phase_limited_demand=phase_limited,rate_limited_demand=rate_limited),surface,clone)
+                phase_limited_demand=phase_limited,rate_limited_demand=rate_limited,
+                surface_admission_limited_observations=self.surface.pending_overflow_observations
+                    if surface_reviewed else 0),surface,clone,surface_reviewed)
 
     @torch.no_grad()
     def apply(self, model, plan, update, target, peak):
@@ -205,6 +231,8 @@ class CaptureAllocation:
         if len(torch.unique(torch.cat((split,clone,donors)))) != len(split)+len(clone)+len(donors):
             raise ValueError('Capture mutation rows overlap')
         if not len(split) and not len(clone) and not len(donors) and not surface_count:
+            if plan.surface_reviewed:
+                self.surface.consume()
             return count
         axes = model.get_scaling[split, :2].argmax(1)
         child_references = contracted_tangent_scales(self.reference_log_scales[split], axes).repeat(2, 1).clamp_min(self.minimum_log_scale)
@@ -234,8 +262,6 @@ class CaptureAllocation:
             remove[remapped] = True
             model.prune_points(remove)
         model.tmp_radii = None
-        if surface_count:
-            self.surface.consume()
         keep[split] = False
         self.reference_log_scales = torch.cat((self.reference_log_scales[keep],child_references,clone_references,surface_scales))
         self.last_mutation[clone] = update
@@ -252,15 +278,20 @@ class CaptureAllocation:
         for name in ('last_pose','last_geometry_support_pose','last_spill_pose'):
             setattr(self, name, torch.cat((getattr(self, name)[keep],
                 torch.full((new_count,), -1, device=keep.device))))
+        self.mutation_witness_views = torch.cat((self.mutation_witness_views[keep],
+            self.mutation_witness_views.new_full((new_count, 2), -1)))
         model.xyz_gradient_accum.zero_()
         model.denom.zero_()
+        if plan.surface_reviewed or surface_count:
+            self.surface.consume()
         return max(count, transient)
 
     def state_dict(self):
         return dict(state=self.state, last_pose=self.last_pose, birth=self.birth,
             last_geometry_support_pose=self.last_geometry_support_pose, last_spill_pose=self.last_spill_pose, ids=self.ids,
             parent_ids=self.parent_ids, next_id=self.next_id, reference_log_scales=self.reference_log_scales,
-            last_mutation=self.last_mutation,surface=self.surface.state_dict() if self.surface is not None else None)
+            last_mutation=self.last_mutation,mutation_witness_views=self.mutation_witness_views,
+            surface=self.surface.state_dict() if self.surface is not None else None)
 
     def load_state_dict(self, value):
         count = len(value['ids'])
@@ -279,6 +310,21 @@ class CaptureAllocation:
                 isinstance(value['next_id'], bool) or not isinstance(value['next_id'], int) or
                 value['next_id'] <= int(value['ids'].max()) or (value['parent_ids'] >= value['next_id']).any()):
             raise ValueError('Invalid Capture allocation checkpoint state')
+        witnessed = value.get('mutation_witness_views')
+        if (not torch.is_tensor(witnessed) or witnessed.dtype != torch.int32 or witnessed.shape != (count, 2)
+                or (witnessed < -1).any() or ((witnessed[:, 0] < 0) & (witnessed[:, 1] >= 0)).any()):
+            raise ValueError('Invalid Capture mutation witness metadata')
+        if self.surface is None:
+            if (witnessed >= 0).any():
+                raise ValueError('Capture mutation witnesses require training captures')
+        else:
+            if (witnessed >= len(self._mutation_center_ids)).any():
+                raise ValueError('Capture mutation witness outside the training view table')
+            centers = self._mutation_center_ids[witnessed.long().clamp_min(0)]
+            if (((witnessed >= 0) & (centers < 0)).any()
+                    or ((witnessed[:, 1] >= 0) & (centers[:, 0] == centers[:, 1])).any()):
+                raise ValueError('Capture mutation witnesses are not from independent training centers')
+        self.mutation_witness_views = witnessed
         self.state = value['state']
         self.last_pose, self.birth = value['last_pose'], value['birth']
         self.last_mutation = value['last_mutation']

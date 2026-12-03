@@ -20,7 +20,7 @@ from .training import (
 )
 from .capture_color import capture_target_cache, write_capture_ply
 
-CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v4"
+CHECKPOINT_PAYLOAD = "gosmos-capture-checkpoint-payload/v5"
 SUPERVISION = {
     "schema": SCENE_SUPERVISION_PROFILE,
     "rgb_weight": 1.0, "coverage_weight": 0.5,
@@ -45,12 +45,28 @@ DENSITY = {
     "schema": SCENE_DENSITY_POLICY,
     "allocation": "validated-pixel-surface-clone-cooldown-allocation/v3",
     "evidence_interval": 1,
+    "screen_pressure_evidence": "positive-alpha-contribution/v1",
     **CAPTURE_DENSITY_CONFIG,
     "maximum_initial_points": 500000,
     "recolor_seeds": True,
     "dense_initialization": True,
     "allocation_end_fraction": 0.8,
 }
+
+
+def _capture_density_for_schedule(
+    total_updates: int, train_view_count: int, allocation_start: int, allocation_interval: int,
+) -> dict[str, Any]:
+    last_growth_update = min(
+        math.ceil(total_updates * DENSITY['allocation_end_fraction']) - 1,
+        total_updates - DENSITY['grace_updates'],
+    )
+    last_growth_cycle = last_growth_update // allocation_interval * allocation_interval
+    legacy_repeat_visit = 1 + DENSITY['surface_observe_interval']
+    # Revisit early only if uniform draws cannot average a second observation before growth ends.
+    if allocation_start <= last_growth_cycle < train_view_count * legacy_repeat_visit:
+        return {**DENSITY, 'surface_observe_interval': 3}
+    return DENSITY
 
 
 def _detail_refinement_indices(dataset: Any, train_indices: tuple[int, ...]) -> tuple[int, ...]:
@@ -283,10 +299,14 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     supervision_identity = dict(SUPERVISION)
     if color_adapter is not None:
         supervision_identity['capture_color_adapter'] = color_adapter
-    profile_fingerprint, density_fingerprint = sha256_json(supervision_identity), sha256_json(DENSITY)
+    total_updates = settings["fixed_updates"]
+    allocation_start = min(500, max(50, total_updates // 20))
+    allocation_interval = min(100, max(10, total_updates // 50))
+    density = _capture_density_for_schedule(total_updates, len(train_indices), allocation_start, allocation_interval)
+    profile_fingerprint, density_fingerprint = sha256_json(supervision_identity), sha256_json(density)
     compatibility = _compatibility(document, dataset, profile_fingerprint, density_fingerprint, initialization)
     completed, final_loss = 0, 0.0
-    allocation = CaptureAllocation(model,DENSITY,cameras=cameras,targets=targets,pose_ids=pose_ids)
+    allocation = CaptureAllocation(model,density,cameras=cameras,targets=targets,pose_ids=pose_ids)
     sampler = CaptureSampler(train_indices, refinement_indices, settings['seed'], settings['fixed_updates'],
         SUPERVISION['geometry_replay_fraction'], SUPERVISION['detail_refinement_start_fraction'])
     runtime = {}
@@ -312,8 +332,6 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
     peak_count = runtime.get('peak_count', count)
     loss_ema = runtime.get('loss_ema', final_loss)
     mutation_totals = runtime.get('mutation_totals', {})
-    allocation_start = min(500, max(50, settings["fixed_updates"] // 20))
-    allocation_interval = min(100, max(10, settings["fixed_updates"] // 50))
     writer.emit("lifecycle", {"state": "training", "completed": completed, "total": settings["fixed_updates"],
         "gaussians": count, "profile_fingerprint": profile_fingerprint, "density_fingerprint": density_fingerprint})
     background = torch.zeros(3, dtype=torch.float32, device="cuda")
@@ -352,7 +370,8 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
             if rendered["viewspace_points"].grad is not None:
                 visible = rendered["radii"] > 0
                 model.max_radii2D[visible] = torch.maximum(model.max_radii2D[visible], rendered["radii"][visible].float())
-                model.add_densification_stats(rendered["viewspace_points"], visible)
+                contributors = visible & (rendered["attribution"]["contribution"].reshape(-1) > 0)
+                model.add_densification_stats(rendered["viewspace_points"], contributors)
             capture_optimizer_step(model, scale_evidence, torch)
             model.optimizer.zero_grad(set_to_none=True)
             model._scaling[:,:2].clamp_(min=math.log(extent*1e-5),max=math.log(extent))
@@ -429,7 +448,7 @@ def execute_scene_training(document: dict[str, Any], dataset: Any, capabilities:
         "mutation_totals": mutation_totals,
         "allocation_evidence": {
             "surface_observed_cameras": len(allocation.surface.view_observations),
-            "surface_sampling_draws": sum(1+(visits-1)//DENSITY['surface_observe_interval']
+            "surface_sampling_draws": sum(1+(visits-1)//density['surface_observe_interval']
                 for visits in allocation.surface.view_observations.values()),
             "scope": "recent decayed multi-view evidence; contribution is not reconstruction utility",
             "observed_gaussians": int((allocation.state['observations'] > 0).sum()),

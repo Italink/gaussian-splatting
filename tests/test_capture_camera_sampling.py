@@ -31,7 +31,7 @@ def write_png(path, pixels):
     path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
 
 
-def sampling_dataset(temporary):
+def sampling_dataset(temporary, view_count=4):
     root = scene_dataset(temporary)
     manifest = json.loads((root / 'manifest.json').read_text())
     document = json.loads((root / 'cameras.json').read_text())
@@ -40,7 +40,7 @@ def sampling_dataset(temporary):
     pixels = {name: _decode_png16(root / view[name], channels, 2, 2)
         for name, channels in (('color', 4), ('coverage', 1), ('geometry', 4))}
     cameras, views, records = [], [], []
-    for index in range(4):
+    for index in range(view_count):
         camera = copy.deepcopy(original)
         camera['index'] = index
         if index == 0:
@@ -54,6 +54,11 @@ def sampling_dataset(temporary):
         elif index == 3:
             camera['fx'] *= 1.5
             camera['fy'] *= 1.5
+        elif index >= 4:
+            center = np.asarray(camera['center_training_m']) + np.array([0.0, 0.0, (index - 3) * 0.07])
+            rotation = np.array([camera[name] for name in ('right_row', 'down_row', 'forward_row')])
+            camera['center_training_m'] = center.tolist()
+            camera['translation'] = (-rotation @ center).tolist()
         cameras.append(camera)
         record = dict(view, camera_index=index)
         for name in ('color', 'coverage', 'geometry'):
@@ -67,7 +72,7 @@ def sampling_dataset(temporary):
             record['inverse_depth_scale'], 'train', record['color_decode_scale']))
     document['cameras'] = cameras
     (root / 'cameras.json').write_text(json.dumps(document), encoding='utf-8')
-    manifest.update(views=views, capture_pixel_count=28)
+    manifest.update(views=views, capture_pixel_count=sum(c['width'] * c['height'] for c in cameras))
     paths = {'cameras.json', 'initial_points.ply', 'materials.json', 'transform.json'}
     paths.update(record[name] for record in views for name in ('color', 'coverage', 'geometry'))
     manifest['files'] = [{'path': name, 'sha256': hashlib.sha256((root / name).read_bytes()).hexdigest().upper(),
@@ -118,6 +123,47 @@ class CaptureCameraSamplingTests(unittest.TestCase):
             self.assertNotEqual(0, process.returncode)
             events = [json.loads(line) for line in process.stdout.splitlines() if line.startswith('{')]
             self.assertEqual('checkpoint_incompatible', next(event['payload']['code'] for event in events if event['type'] == 'failure'))
+
+    def test_cli_reobserves_surface_demand_in_a_sparse_growth_window(self):
+        repository = Path(__file__).resolve().parents[1]
+        capabilities = build_capabilities(repository)
+        self.assertTrue(capabilities['ready'], 'A real CUDA Trainer is required')
+        fingerprints = set()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for count, interval in ((8, 3), (4, 10)):
+                with self.subTest(training_views=count):
+                    work = root / str(count)
+                    work.mkdir()
+                    dataset = sampling_dataset(work, view_count=count)
+                    request = make_request(dataset)
+                    request['output']['path'] = str(work / 'output')
+                    request['dataset'].update(schema=SCENE_DATASET_SCHEMA, capture_plan_identity='controlled-plan-fixture')
+                    request['training'].update(supervision_profile=SCENE_SUPERVISION_PROFILE,
+                        density_policy=SCENE_DENSITY_POLICY, fixed_updates=260, budget={'target': 1, 'peak': 1})
+                    request['trainer_fingerprint'] = dict(schema='gosmos-trainer-fingerprint/v1',
+                        source_id=capabilities['source']['id'], content_sha256=capabilities['source']['content_sha256'],
+                        capability_sha256=capabilities['capability_sha256'], license_sha256=capabilities['license']['sha256'])
+                    request['request_sha256'] = request_sha256(request)
+                    path = work / 'request.json'
+                    path.write_text(json.dumps(request), encoding='utf-8')
+                    process = subprocess.run([sys.executable, str(repository / 'gosmos_trainer.py'), 'run', '--request', str(path)],
+                        cwd=repository, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+                    self.assertEqual(0, process.returncode, process.stdout[-4000:])
+                    events = [json.loads(line) for line in process.stdout.splitlines() if line.startswith('{')]
+                    self.assertTrue(any(e['type'] == 'density' and e['payload']['phase'] == 'allocation' for e in events))
+                    result = json.loads((work / 'output' / 'trainer-result.json').read_text())
+                    self.assertEqual('succeeded', result['status'])
+                    self.assertTrue(Path(result['ply']).is_file())
+                    usage = [v['updates'] for v in result['camera_usage']]
+                    self.assertEqual(count, len(usage))
+                    self.assertEqual(260, sum(usage))
+                    self.assertTrue(all(v >= 4 for v in usage))
+                    expected = sum(len(range(1, visits + 1, interval)) for visits in usage)
+                    self.assertEqual(expected, result['allocation_evidence']['surface_sampling_draws'],
+                        f'The CLI reported the wrong repeat cadence for {count} views and 260 CUDA updates')
+                    fingerprints.add(result['density_fingerprint'])
+            self.assertEqual(2, len(fingerprints), 'Changing cadence must change the checkpoint density fingerprint')
 
     def test_real_entrypoint_cancellation_keeps_checkpoint_and_output_failure_is_typed(self):
         import io
