@@ -196,6 +196,7 @@ def train_tile(
     loss_accum_gpu = torch.zeros((), dtype=torch.float32, device=device)
     l1_accum_gpu = torch.zeros((), dtype=torch.float32, device=device)
     view_err_gpu = torch.zeros((n_train,), dtype=torch.float32, device=device)
+    view_hole_gpu = torch.zeros((n_train,), dtype=torch.float32, device=device)
     view_visited = np.zeros((n_train,), dtype=bool)
     accum_count = 0
 
@@ -281,7 +282,17 @@ def train_tile(
             # 100% zero-sync GPU accumulation inside the step loop
             loss_accum_gpu += loss.detach()
             l1_accum_gpu += l1_t
-            view_err_gpu[sample.view_index] = (l1_t + 0.5 * ssim_t) / max(sample.target_frac, 0.08)
+            with torch.no_grad():
+                fg_hole_frac = (
+                    ((sample.mask_u8 == MASK_INSIDE_TILE_TARGET) & (render_out["alpha"] < 0.85))
+                    .to(torch.float32)
+                    .mean()
+                    / max(sample.target_frac, 0.02)
+                )
+            view_hole_gpu[sample.view_index] = fg_hole_frac
+            view_err_gpu[sample.view_index] = (
+                (l1_t + 0.5 * ssim_t) / max(sample.target_frac, 0.08) + 2.0 * fg_hole_frac
+            )
             view_visited[sample.view_index] = True
             accum_count += 1
 
@@ -292,7 +303,11 @@ def train_tile(
                 sweeps_completed += 1
                 if scale_level == 0 and not in_polish:
                     full_res_sweeps += 1
-                store.update_view_errors_batch(view_err_gpu.detach().cpu().numpy(), view_visited)
+                store.update_view_errors_batch(
+                    view_err_gpu.detach().cpu().numpy(),
+                    view_visited,
+                    hole_fracs=view_hole_gpu.detach().cpu().numpy(),
+                )
                 view_visited[:] = False
 
                 if pending_enter_polish and not in_polish:
@@ -302,6 +317,11 @@ def train_tile(
                         allow_growth=False,
                         coarse_stage=False,
                         final_compaction=True,
+                        reserve_headroom=15_000,
+                    )
+                    # Final pre-polish alpha-hole seal pass so Stage 3 Polish refines any plugged holes
+                    seed_stats = densifier.replace_in_place_residual_seeding(
+                        model, store, rng, alpha_hole_only=True
                     )
                     in_polish = True
                     pending_enter_polish = False

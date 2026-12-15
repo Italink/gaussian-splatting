@@ -513,6 +513,7 @@ class CachedTileViewStore:
             self.entries: list[_CachedViewEntry] = list(pool.map(_load_one, enumerate(self.views)))
 
         self.view_error_ema = np.ones((len(self.entries),), dtype=np.float64)
+        self.view_hole_ema = np.zeros((len(self.entries),), dtype=np.float64)
         self._uniform_order: list[int] = []
         self._uniform_pos = 0
         self._error_draws_left = 0
@@ -523,13 +524,25 @@ class CachedTileViewStore:
         self._uniform_order = [int(i) for i in self._rng.permutation(len(self.entries))]
         self._uniform_pos = 0
 
-    def update_view_errors_batch(self, normalized_errors: np.ndarray, visited_mask: np.ndarray) -> None:
+    def update_view_errors_batch(
+        self,
+        normalized_errors: np.ndarray,
+        visited_mask: np.ndarray,
+        hole_fracs: np.ndarray | None = None,
+    ) -> None:
         valid = visited_mask & np.isfinite(normalized_errors)
         if np.any(valid):
             self.view_error_ema[valid] = (
                 0.7 * self.view_error_ema[valid]
                 + 0.3 * np.maximum(normalized_errors[valid], 1e-4)
             )
+        if hole_fracs is not None:
+            hvalid = visited_mask & np.isfinite(hole_fracs)
+            if np.any(hvalid):
+                self.view_hole_ema[hvalid] = (
+                    0.5 * self.view_hole_ema[hvalid]
+                    + 0.5 * np.maximum(hole_fracs[hvalid], 0.0)
+                )
 
     def get_view(self, index: int, scale_level: int = 0) -> UrbanViewSample:
         e = self.entries[index]

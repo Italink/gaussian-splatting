@@ -51,9 +51,10 @@ class DensificationConfig:
     max_gaussians_per_tile: int = 2_400_000
     max_split_per_cycle: int = 110_000
     max_clone_per_cycle: int = 30_000
-    residual_seed_views_per_pass: int = 24
+    residual_seed_views_per_pass: int = 32
     residual_seed_max_points_per_pass: int = 50_000
     residual_seed_error_threshold: float = 0.050
+    residual_seed_alpha_hole_threshold: float = 0.85
     residual_parent_attenuate: float = 0.30
 
 
@@ -168,12 +169,19 @@ class UrbanDensifier:
         op_thresh = cfg.polish_prune_min_opacity if final_compaction else cfg.prune_min_opacity
         w_thresh = cfg.polish_max_weight_thresh if final_compaction else cfg.prune_max_weight_thresh
 
-        # RadSplat view-invariant max-weight pruning (with 1-epoch grace for newborn children)
+        # RadSplat view-invariant max-weight pruning (with 1-epoch grace for newborn children).
+        # Scale the macro-scale prune ceiling with observed GSD so distant upper-hemisphere-only
+        # patches (GSD ~0.20-0.30 m) are never guillotined while bridging gaps.
         low_contrib = (self.age_epochs >= 2) & (self.epoch_max_weight < w_thresh)
+        max_allowed_scale = torch.where(
+            self.min_obs_gsd < 1e5,
+            torch.clamp(self.min_obs_gsd * 24.0, min=cfg.prune_max_scale_m, max=3.50),
+            torch.full_like(s_max, cfg.prune_max_scale_m),
+        )
         dead_mask = (
             (opacities < op_thresh)
             | low_contrib
-            | (s_max > cfg.prune_max_scale_m)
+            | (s_max > max_allowed_scale)
             | (~in_halo)
             | (self.invisible_epochs >= cfg.max_invisible_epochs)
         )
@@ -421,23 +429,56 @@ class UrbanDensifier:
         model: UrbanGaussianModel,
         store: CachedTileViewStore,
         rng: np.random.Generator,
+        alpha_hole_only: bool = False,
     ) -> dict[str, int]:
-        """Epoch-aligned residual seeding inside core + 2.5m collar with lazy normal loading & strong parent replacement."""
+        """Epoch-aligned residual & alpha-hole seeding across near and far upper-hemisphere views."""
         cfg = self.cfg
         headroom = max(0, cfg.max_gaussians_per_tile - model.num_gaussians)
         if headroom <= 0 or len(store.entries) < 2:
             return {"seeded": 0, "attenuated_parents": 0}
 
-        # Pick top-error views + a few random views from the RAM cache
-        k_views = min(cfg.residual_seed_views_per_pass, len(store.entries))
-        top_k = max(1, k_views // 2)
-        sorted_err = np.argsort(-store.view_error_ema)
-        chosen = list(int(i) for i in sorted_err[:top_k])
-        rest = [int(i) for i in sorted_err[top_k:]]
-        if rest and len(chosen) < k_views:
-            chosen.extend(int(i) for i in rng.choice(rest, size=min(k_views - len(chosen), len(rest)), replace=False))
+        # Pick 3 stratified groups: worst foreground alpha-hole views, worst RGB error views, and
+        # spread upper-hemisphere / random views so far dome holes always have overlapping peers
+        # to cross-verify depth against.
+        n_entries = len(store.entries)
+        k_views = min(cfg.residual_seed_views_per_pass, n_entries)
+        chosen_set: list[int] = []
+        seen_idx: set[int] = set()
 
-        samples = [store.get_view(i, scale_level=0) for i in chosen]
+        def _add_idx(idx_val: int) -> None:
+            if idx_val not in seen_idx and len(chosen_set) < k_views:
+                seen_idx.add(idx_val)
+                chosen_set.append(idx_val)
+
+        hole_k = max(2, k_views // 3)
+        for i in np.argsort(-store.view_hole_ema):
+            if len(chosen_set) >= hole_k or store.view_hole_ema[int(i)] <= 1e-6:
+                break
+            _add_idx(int(i))
+
+        err_k = len(chosen_set) + max(2, k_views // 3)
+        for i in np.argsort(-store.view_error_ema):
+            if len(chosen_set) >= err_k:
+                break
+            _add_idx(int(i))
+
+        # Guarantee azimuth-spread tier3_oblique peers whenever dome views exist so far-range
+        # alpha-hole seeds can always cross-verify multi-view depth cleanly.
+        t3_indices = [idx for idx, e in enumerate(store.entries) if e.meta.tier == "tier3_oblique"]
+        if t3_indices and len(chosen_set) < k_views:
+            t3_want = min(8, len(t3_indices), k_views - len(chosen_set))
+            if t3_want > 0:
+                stride_t3 = max(1, len(t3_indices) // t3_want)
+                offset_t3 = int(rng.integers(0, len(t3_indices)))
+                for j in range(t3_want):
+                    _add_idx(t3_indices[(offset_t3 + j * stride_t3) % len(t3_indices)])
+
+        rest = [i for i in range(n_entries) if i not in seen_idx]
+        if rest and len(chosen_set) < k_views:
+            for i in rng.choice(rest, size=min(k_views - len(chosen_set), len(rest)), replace=False):
+                _add_idx(int(i))
+
+        samples = [store.get_view(i, scale_level=0) for i in chosen_set]
         budget = min(cfg.residual_seed_max_points_per_pass, headroom)
         per_view_cap = max(128, budget // max(len(samples), 1))
 
@@ -445,11 +486,13 @@ class UrbanDensifier:
         seed_col_list: list[torch.Tensor] = []
         seed_nrm_list: list[torch.Tensor] = []
         seed_gsd_list: list[torch.Tensor] = []
+        seed_is_hole_list: list[torch.Tensor] = []
 
         for v_i, sample in enumerate(samples):
             render_out = model.render(sample)
             pred_srgb = extended_srgb_oetf(torch.clamp(render_out["color_linear"], min=0.0))
             err_map = (pred_srgb - sample.gt_srgb).abs().mean(dim=0)
+            alpha = render_out["alpha"].squeeze(0)
 
             depth = sample.depth_m.squeeze(0)
             mask = sample.mask_u8.squeeze(0)
@@ -466,19 +509,26 @@ class UrbanDensifier:
             )
             smooth_depth = torch.maximum(dz_x, dz_y) < (0.04 * depth.clamp_min(0.1))
 
+            is_hole = alpha < cfg.residual_seed_alpha_hole_threshold
+            seed_score = err_map + torch.where(is_hole, 2.5 * (1.0 - alpha), torch.zeros_like(alpha))
+            if alpha_hole_only:
+                trigger = is_hole
+            else:
+                trigger = (err_map > cfg.residual_seed_error_threshold) | is_hole
+
             valid = (
                 (mask == MASK_INSIDE_TILE_TARGET)
                 & (depth > 0.25)
                 & smooth_depth
-                & (err_map > cfg.residual_seed_error_threshold)
+                & trigger
             )
             ys, xs = torch.nonzero(valid, as_tuple=True)
             if ys.numel() == 0:
                 continue
 
-            errs = err_map[ys, xs]
+            scores_v = seed_score[ys, xs]
             if ys.numel() > per_view_cap * 3:
-                top = torch.topk(errs, k=per_view_cap * 3, sorted=False).indices
+                top = torch.topk(scores_v, k=per_view_cap * 3, sorted=False).indices
                 ys, xs = ys[top], xs[top]
 
             z = depth[ys, xs]
@@ -514,7 +564,9 @@ class UrbanDensifier:
                 if not bool(in_img.any().item()):
                     continue
                 other_d = other.depth_m[0, ov[in_img], ou[in_img]]
-                tol = torch.clamp(oz[in_img] * 0.025, min=0.05, max=0.50)
+                # Scale multi-view depth tolerance proportionally with distance up to 6 m so
+                # 350-450 m upper-hemisphere views cross-verify cleanly on oblique facades.
+                tol = torch.clamp(oz[in_img] * 0.035, min=0.08, max=6.0)
                 match = (other_d > 0.25) & ((other_d - oz[in_img]).abs() <= tol)
                 idx_in = torch.nonzero(in_img, as_tuple=False).squeeze(-1)
                 verified[idx_in[match]] = True
@@ -527,7 +579,7 @@ class UrbanDensifier:
             p_k = p_world[keep_v]
             z_k = z[keep_v]
             if p_k.shape[0] > per_view_cap:
-                top = torch.topk(err_map[ys_k, xs_k], k=per_view_cap, sorted=False).indices
+                top = torch.topk(seed_score[ys_k, xs_k], k=per_view_cap, sorted=False).indices
                 ys_k, xs_k, p_k, z_k = ys_k[top], xs_k[top], p_k[top], z_k[top]
 
             # Lazy load normal map if present; otherwise derive crisp surface normals on GPU from depth_m
@@ -553,11 +605,12 @@ class UrbanDensifier:
                 n_cam = torch.where(flip, -n_cam, n_cam)
                 nrm_k = torch.nn.functional.normalize(n_cam @ w2c[:3, :3], dim=-1)
             focal = 0.5 * (sample.fx + sample.fy)
-            gsd_k = (z_k / max(focal, 1.0)).clamp(min=0.002, max=0.25)
+            gsd_k = (z_k / max(focal, 1.0)).clamp(min=0.002, max=0.45)
             seed_xyz_list.append(p_k)
             seed_col_list.append(sample.gt_srgb[:, ys_k, xs_k].T)
             seed_nrm_list.append(nrm_k)
             seed_gsd_list.append(gsd_k)
+            seed_is_hole_list.append(is_hole[ys_k, xs_k])
 
         if not seed_xyz_list:
             return {"seeded": 0, "attenuated_parents": 0}
@@ -566,21 +619,39 @@ class UrbanDensifier:
         seed_col = torch.cat(seed_col_list, dim=0)
         seed_nrm = torch.cat(seed_nrm_list, dim=0)
         seed_gsd = torch.cat(seed_gsd_list, dim=0)
+        seed_is_hole = torch.cat(seed_is_hole_list, dim=0)
 
         if seed_xyz.shape[0] > budget:
-            perm = torch.randperm(seed_xyz.shape[0], device=self.device)[:budget]
-            seed_xyz, seed_col, seed_nrm, seed_gsd = seed_xyz[perm], seed_col[perm], seed_nrm[perm], seed_gsd[perm]
+            # Always keep alpha-hole seeds ahead of non-hole RGB refinement seeds
+            hole_idx = torch.nonzero(seed_is_hole, as_tuple=False).squeeze(-1)
+            non_hole_idx = torch.nonzero(~seed_is_hole, as_tuple=False).squeeze(-1)
+            if hole_idx.numel() >= budget:
+                perm = hole_idx[torch.randperm(hole_idx.numel(), device=self.device)[:budget]]
+            else:
+                rem = budget - int(hole_idx.numel())
+                perm_nh = non_hole_idx[torch.randperm(non_hole_idx.numel(), device=self.device)[:rem]]
+                perm = torch.cat([hole_idx, perm_nh], dim=0)
+            seed_xyz = seed_xyz[perm]
+            seed_col = seed_col[perm]
+            seed_nrm = seed_nrm[perm]
+            seed_gsd = seed_gsd[perm]
+            seed_is_hole = seed_is_hole[perm]
 
-        attenuated_count = self._attenuate_coarse_parents(model, seed_xyz, seed_gsd)
+        non_hole_mask = ~seed_is_hole
+        attenuated_count = (
+            self._attenuate_coarse_parents(model, seed_xyz[non_hole_mask], seed_gsd[non_hole_mask])
+            if bool(non_hole_mask.any().item())
+            else 0
+        )
 
         quats, has_nrm = normals_to_surfel_frames(seed_nrm)
         hp = model.hparams
-        s_t = torch.clamp(seed_gsd * 1.15, min=hp.min_scale_m, max=hp.max_scale_m)
+        s_mult = torch.where(seed_is_hole, torch.full_like(seed_gsd, 1.45), torch.full_like(seed_gsd, 1.15))
+        s_t = torch.clamp(seed_gsd * s_mult, min=hp.min_scale_m, max=hp.max_scale_m)
         s_n = torch.where(has_nrm, torch.clamp(seed_gsd * 0.40, min=hp.min_scale_m), s_t)
         scales_3d = torch.stack([s_t, s_t, s_n], dim=-1)
-        op_logits = inverse_sigmoid(
-            torch.full((seed_xyz.shape[0], 1), 0.65, dtype=torch.float32, device=self.device)
-        )
+        init_op = torch.where(seed_is_hole, torch.full_like(seed_gsd, 0.85), torch.full_like(seed_gsd, 0.65)).unsqueeze(-1)
+        op_logits = inverse_sigmoid(init_op)
 
         new_params = {
             "xyz": seed_xyz,
