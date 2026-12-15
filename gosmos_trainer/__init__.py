@@ -1,25 +1,21 @@
 from .contract import (
     CAPABILITIES_SCHEMA,
-    CHECKPOINT_SCHEMA,
     DATASET_SCHEMA,
-    EVENT_SCHEMA,
     OUTPUT_PROFILE,
+    RASTERIZER_CONTRACT,
     REQUEST_SCHEMA,
     ContractError,
     canonical_json,
-    request_sha256,
-    validate_request,
+    sha256_json,
 )
 
 __all__ = [
     "CAPABILITIES_SCHEMA",
-    "CHECKPOINT_SCHEMA",
     "DATASET_SCHEMA",
-    "EVENT_SCHEMA",
     "OUTPUT_PROFILE",
+    "RASTERIZER_CONTRACT",
     "REQUEST_SCHEMA",
     "ContractError",
     "canonical_json",
-    "request_sha256",
-    "validate_request",
+    "sha256_json",
 ]
