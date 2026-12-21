@@ -278,6 +278,8 @@ def train_tile(
                 polish_start_step=active_polish_start,
                 total_steps=active_total_steps,
             )
+            if (step % 50 == 0) and (torch.cuda.memory_reserved(device) > 16 * 1024 * 1024 * 1024):
+                torch.cuda.empty_cache()
 
             # 100% zero-sync GPU accumulation inside the step loop
             loss_accum_gpu += loss.detach()
@@ -346,6 +348,8 @@ def train_tile(
                     # Run residual seeding immediately after densify_and_prune every 2 full-res sweeps
                     if will_seed:
                         seed_stats = densifier.replace_in_place_residual_seeding(model, store, rng)
+                if densify_stats is not None or seed_stats is not None:
+                    torch.cuda.empty_cache()
 
                 # Flush GPU loss accumulators & log multi-frequency volume distribution once per sweep
                 with torch.no_grad():
@@ -376,6 +380,8 @@ def train_tile(
                     "scale_p90_m": s_p90,
                     "log10_vol_p10_p50_p90": [round(x, 2) for x in lv_q],
                     "vram_peak_mb": round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 1),
+                    "vram_reserved_peak_mb": round(torch.cuda.max_memory_reserved(device) / (1024 * 1024), 1),
+                    "vram_reserved_mb": round(torch.cuda.memory_reserved(device) / (1024 * 1024), 1),
                 }
                 if densify_stats is not None:
                     record["densify"] = densify_stats
