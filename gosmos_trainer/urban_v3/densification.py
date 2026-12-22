@@ -655,7 +655,7 @@ class UrbanDensifier:
 
         new_params = {
             "xyz": seed_xyz,
-            "encoded_srgb": seed_col.clamp(0.0, 8.0),
+            "encoded_srgb": seed_col.clamp(0.0, float(model.hparams.max_encoded_srgb)),
             "log_scales": torch.log(scales_3d),
             "rotations": quats,
             "opacity_logits": op_logits,

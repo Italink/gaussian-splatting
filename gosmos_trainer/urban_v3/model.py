@@ -49,6 +49,9 @@ class TrainingHyperparams:
     antialiasing: bool = True
     enable_init_merge: bool = True
     seam_collar_m: float = 2.5
+    max_encoded_srgb: float = 2.4
+    blend_space: str = "display_srgb"
+    pac_jitter_prob: float = 0.12
 
 
 def wsd_lr(
@@ -502,8 +505,11 @@ class UrbanGaussianModel:
         self._init_optimizer_states()
         return self.init_merge_stats
 
+    def get_display_srgb(self) -> torch.Tensor:
+        return torch.clamp(self.params["encoded_srgb"], min=0.0, max=float(self.hparams.max_encoded_srgb))
+
     def get_linear_rgb(self) -> torch.Tensor:
-        return extended_srgb_eotf(torch.clamp(self.params["encoded_srgb"], min=0.0))
+        return extended_srgb_eotf(self.get_display_srgb())
 
     def get_scales(self) -> torch.Tensor:
         return torch.exp(self.params["log_scales"])
@@ -523,12 +529,14 @@ class UrbanGaussianModel:
         sample: UrbanViewSample,
         bg_color: torch.Tensor | None = None,
         scale_modifier: float = 1.0,
+        antialiasing: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         bg = self.bg_color if bg_color is None else bg_color
+        use_aa = self.hparams.antialiasing if antialiasing is None else bool(antialiasing)
         settings = make_raster_settings(
             sample=sample,
             bg_color=bg,
-            antialiasing=self.hparams.antialiasing,
+            antialiasing=use_aa,
             scale_modifier=scale_modifier,
         )
         rasterizer = GaussianRasterizer(settings)
@@ -542,7 +550,8 @@ class UrbanGaussianModel:
             means2d.retain_grad()
             means2d_abs.retain_grad()
 
-        linear_rgb = self.get_linear_rgb()
+        use_display_srgb = self.hparams.blend_space == "display_srgb"
+        colors_precomp = self.get_display_srgb() if use_display_srgb else self.get_linear_rgb()
         opacities = self.get_opacities()
         scales = self.get_scales()
         rotations = self.get_rotations()
@@ -560,12 +569,28 @@ class UrbanGaussianModel:
             means2D=means2d,
             means2D_abs=means2d_abs,
             opacities=opacities,
-            colors_precomp=linear_rgb,
+            colors_precomp=colors_precomp,
             scales=scales,
             rotations=rotations,
         )
+        if use_display_srgb:
+            # Exact ADR-0067 CompositeAccumColorPS semantics:
+            # accumulate foreground in Display-sRGB, unpremultiply by SafeAlpha, apply EOTF,
+            # and re-multiply by SafeAlpha for physical linear background compositing.
+            safe_alpha = out_alpha.clamp(0.0, 1.0)
+            fg_disp = torch.where(
+                safe_alpha > 1e-4,
+                out_color / safe_alpha.clamp_min(1e-4),
+                torch.zeros_like(out_color),
+            ).clamp_min(0.0)
+            out_linear = extended_srgb_eotf(fg_disp) * safe_alpha
+            out_srgb = out_color
+        else:
+            out_linear = out_color
+            out_srgb = None
         return {
-            "color_linear": out_color,
+            "color_linear": out_linear,
+            "color_srgb": out_srgb,
             "alpha": out_alpha,
             "depth_premul": out_depth,
             "radii": radii,
@@ -615,6 +640,7 @@ class UrbanGaussianModel:
                 beta2=hp.beta2,
                 eps=hp.adam_eps,
             )
+            self.params["encoded_srgb"].clamp_(0.0, float(hp.max_encoded_srgb))
 
         return {
             "lr_xyz_mult": lr_xyz_mult,
@@ -681,7 +707,7 @@ class UrbanGaussianModel:
         path.parent.mkdir(parents=True, exist_ok=True)
         with torch.no_grad():
             xyz = self.params["xyz"].detach().cpu().numpy().astype(np.float32)
-            encoded = self.params["encoded_srgb"].detach().clamp_min(0.0).cpu().numpy().astype(np.float32)
+            encoded = self.params["encoded_srgb"].detach().clamp(0.0, float(self.hparams.max_encoded_srgb)).cpu().numpy().astype(np.float32)
             log_scales = self.params["log_scales"].detach().cpu().numpy().astype(np.float32)
             rotations = self.get_rotations().detach().cpu().numpy().astype(np.float32)
             op_logits = self.params["opacity_logits"].detach().cpu().numpy().astype(np.float32).reshape(-1)

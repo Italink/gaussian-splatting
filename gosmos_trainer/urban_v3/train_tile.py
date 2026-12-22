@@ -243,7 +243,17 @@ def train_tile(
             )
 
             model.zero_grad()
-            render_out = model.render(sample)
+            # Stochastic PAC=0 jitter on non-polish full-res steps suppresses subpixel salt-and-pepper
+            # pairs while letting Stage 3 polish converge cleanly for antialiasing=True.
+            use_aa = hparams.antialiasing
+            if (
+                scale_level == 0
+                and (not in_polish)
+                and hparams.pac_jitter_prob > 0.0
+                and float(rng.random()) < hparams.pac_jitter_prob
+            ):
+                use_aa = False
+            render_out = model.render(sample, antialiasing=use_aa)
             # Achromatic random grey background prevents dark-surface alpha cheating without injecting neon color artifacts
             rand_bg_srgb = (
                 torch.rand((1,), dtype=torch.float32, device=device).expand(3) * 0.70

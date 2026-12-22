@@ -568,6 +568,22 @@ class TestUrbanV3Trainer(unittest.TestCase):
             self.assertLess(ev["bg_alpha"], 0.005)
             self.assertLess(ev["depth_p50_m"], 0.03)
 
+            # Verify P2 ADR-0067 Display-sRGB alignment & anti-spike ceiling on exported PLY
+            with Path(summary["export_clipped"]["path"]).open("rb") as fp:
+                exported_ply = PlyData.read(fp, mmap=False)["vertex"].data
+            f_dc = np.stack([exported_ply["f_dc_0"], exported_ply["f_dc_1"], exported_ply["f_dc_2"]], axis=-1)
+            encoded_srgb = f_dc * SH_C0 + 0.5
+            self.assertLessEqual(
+                float(encoded_srgb.max()),
+                TrainingHyperparams.max_encoded_srgb + 1e-4,
+                "Exported encoded_srgb must obey max_encoded_srgb anti-spike ceiling",
+            )
+            self.assertGreaterEqual(
+                float(encoded_srgb.min()),
+                -1e-4,
+                "Exported encoded_srgb must remain non-negative",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
