@@ -239,7 +239,7 @@ class TestUrbanV3Trainer(unittest.TestCase):
         caps = build_capabilities(TRAINER_ROOT)
         self.assertTrue(caps["ready"], f"Probe not ready: {caps}")
         self.assertEqual(caps["contracts"]["rasterizers"], ["gosmos-urban-raster/v3"])
-        self.assertEqual(caps["contracts"]["datasets"], ["gosmos-urban-capture/v3"])
+        self.assertIn("gosmos-urban-capture/v3", caps["contracts"]["datasets"])
 
     def test_free_space_gradient_invariance_174_vs_high_sky(self):
         """Per-pixel free-space gradient must be identical whether 174 pixels or 90% of frame are sky."""

@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from .contract import (
+    ASSET_DATASET_SCHEMA,
+    ASSET_REQUEST_SCHEMA,
     CAPABILITIES_SCHEMA,
     DATASET_SCHEMA,
     OUTPUT_PROFILE,
@@ -94,7 +96,9 @@ def collect_environment(root: Path | None = None) -> dict[str, Any]:
             environment["rasterizer_contract"] == RASTERIZER_CONTRACT
         )
         importlib.import_module("fused_ssim")
+        importlib.import_module("OpenEXR")
         importlib.import_module("gosmos_trainer.urban_v3")
+        importlib.import_module("gosmos_trainer.asset_v1")
         environment["imports_ok"] = True
         if environment["cuda_available"]:
             x = torch.zeros((4, 2), dtype=torch.float32, device="cuda")
@@ -127,8 +131,8 @@ def build_capabilities(
         "commercial_use_requires_explicit_permission": True,
     }
     contracts = {
-        "requests": [REQUEST_SCHEMA],
-        "datasets": [DATASET_SCHEMA],
+        "requests": [REQUEST_SCHEMA, ASSET_REQUEST_SCHEMA],
+        "datasets": [DATASET_SCHEMA, ASSET_DATASET_SCHEMA],
         "rasterizers": [RASTERIZER_CONTRACT],
         "output_profiles": [OUTPUT_PROFILE],
     }
@@ -141,6 +145,12 @@ def build_capabilities(
         "urban_v3_replace_in_place_residual_seed",
         "urban_v3_half_open_tile_clip",
         "adr_0020_extended_srgb_ply",
+        "train_asset",
+        "asset_compact_capture_v1",
+        "asset_native_sh0_sh3",
+        "asset_bounding_sphere_normalization",
+        "asset_continuous_coverage_alpha",
+        "asset_zero_depth_translucent",
     ]
     surface = {
         "schema": CAPABILITIES_SCHEMA,
